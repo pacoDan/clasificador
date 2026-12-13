@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Todos a MD — PDF a Markdown + PlantUML + ASCII</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">MD</div>
+      <div>
+        <h1>Todos a MD</h1>
+        <p class="subtitle">Pipeline asíncrono por página · PlantUML + Arte ASCII · Orden garantizado 1..N</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="poolBadge" class="badge badge-neutral">Cargando pool IA...</span>
+      <button id="openProvidersBtn" class="btn btn-secondary">API Keys &amp; IAs</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <section class="card">
+        <h2>Subir Documento</h2>
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif" hidden />
+          <div class="dropzone-icon">PDF</div>
+          <div id="dropzoneLabel" class="dropzone-text">
+            Arrastra un <strong>.pdf</strong> o imagen aquí<br />
+            <span>o haz clic para seleccionar</span>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label for="executionMode">Estrategia IA</label>
+          <select id="executionMode">
+            <option value="pool">Pool Paralelo (1..N IAs — Más rápido)</option>
+            <option value="specialist_3ai">Pipeline 3 IAs por Página (OCR + PlantUML/ASCII + Unificador)</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label for="dpiSelect">Resolución PNG (DPI)</label>
+          <select id="dpiSelect">
+            <option value="120">120 DPI (Ultra rápido)</option>
+            <option value="160" selected>160 DPI (Recomendado)</option>
+            <option value="220">220 DPI (Alta nitidez / diagramas finos)</option>
+          </select>
+        </div>
+
+        <button id="startJobBtn" class="btn btn-primary btn-full" disabled>
+          Procesar documento
+        </button>
+        <div id="uploadError" class="inline-error hidden"></div>
+      </section>
+
+      <section class="card jobs-card">
+        <div class="card-header-row">
+          <h2>Documentos</h2>
+          <button id="refreshJobsBtn" class="btn-icon" title="Actualizar lista">↻</button>
+        </div>
+        <div id="jobsList" class="jobs-list">
+          <div class="empty-hint">Todavía no hay trabajos procesados.</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Viewer -->
+    <section class="workspace">
+      <div id="emptyWorkspace" class="empty-workspace">
+        <h2>Listo para convertir tu PDF en Markdown en tiempo real</h2>
+        <p>
+          Cada página se rasteriza a PNG con <strong>PyMuPDF</strong> y se envía de forma asíncrona a tus API keys configuradas.
+          Los diagramas UML se convierten a <strong>PlantUML</strong> y los demás gráficos/fotos a <strong>arte ASCII</strong>.
+        </p>
+        <p class="muted">
+          No necesitas esperar a que termine el documento completo: las páginas van apareciendo en vivo manteniendo siempre el orden exacto <strong>1..N</strong>.
+        </p>
+      </div>
+
+      <div id="jobWorkspace" class="job-workspace hidden">
+        <!-- Job header & progress -->
+        <div class="card job-header">
+          <div class="job-title-row">
+            <div>
+              <h2 id="jobTitle">libro.pdf</h2>
+              <div id="jobMeta" class="job-meta"></div>
+            </div>
+            <div class="job-actions">
+              <button id="copyMdBtn" class="btn btn-secondary">Copiar .md</button>
+              <a id="downloadMdBtn" class="btn btn-primary" href="#" download>Descargar .md</a>
+              <button id="cancelJobBtn" class="btn btn-danger hidden">Cancelar</button>
+            </div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-bar">
+              <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-stats">
+              <span id="progressText">0 / 0 páginas</span>
+              <span id="liveIndicator" class="live-dot hidden">En vivo (SSE)</span>
+            </div>
+          </div>
+
+          <!-- Ordered Page Slots 1..N -->
+          <div class="slots-header">
+            <span class="slots-label">Orden de páginas (1..N) — haz clic para inspeccionar:</span>
+            <div class="slots-legend">
+              <span><i class="dot dot-pending"></i>Pendiente</span>
+              <span><i class="dot dot-queued"></i>En cola</span>
+              <span><i class="dot dot-processing"></i>Procesando IA</span>
+              <span><i class="dot dot-done"></i>Lista</span>
+              <span><i class="dot dot-error"></i>Error</span>
+            </div>
+          </div>
+          <div id="pageSlots" class="page-slots"></div>
+        </div>
+
+        <!-- View Tabs -->
+        <div class="card viewer-card">
+          <div class="viewer-toolbar">
+            <div class="tabs">
+              <button class="tab active" data-tab="rendered">Vista Markdown (Orden 1..N)</button>
+              <button class="tab" data-tab="raw">Código .md concatenado</button>
+              <button class="tab" data-tab="compare">Comparar Página (PNG ↔ .md)</button>
+            </div>
+            <label class="checkbox-label">
+              <input id="showPlaceholdersChk" type="checkbox" checked />
+              Mostrar pendientes en orden
+            </label>
+          </div>
+
+          <div id="tabRendered" class="tab-panel markdown-body"></div>
+
+          <div id="tabRaw" class="tab-panel hidden">
+            <pre id="rawMarkdownPre" class="raw-pre"></pre>
+          </div>
+
+          <div id="tabCompare" class="tab-panel hidden">
+            <div class="compare-header">
+              <div>
+                <strong id="comparePageTitle">Página 1</strong>
+                <span id="comparePageMeta" class="muted"></span>
+              </div>
+              <div class="compare-actions">
+                <button id="prevPageBtn" class="btn btn-secondary btn-sm">← Anterior</button>
+                <button id="nextPageBtn" class="btn btn-secondary btn-sm">Siguiente →</button>
+                <button id="retryPageBtn" class="btn btn-secondary btn-sm">Reprocesar página</button>
+                <a id="downloadPageMdBtn" class="btn btn-secondary btn-sm" href="#" download>Descargar página .md</a>
+              </div>
+            </div>
+            <div class="compare-grid">
+              <div class="compare-pane">
+                <h3>Imagen PNG Rasterizada</h3>
+                <div class="image-frame">
+                  <img id="compareImage" alt="Página rasterizada" />
+                  <div id="compareImageEmpty" class="empty-hint hidden">Imagen aún no renderizada.</div>
+                </div>
+              </div>
+              <div class="compare-pane">
+                <h3>Markdown Generado (PlantUML + ASCII)</h3>
+                <div id="compareMarkdown" class="markdown-body compare-md"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal: Providers & API Keys Manager -->
+  <div id="providersModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <h2>Proveedores de IA &amp; Pool de API Keys</h2>
+          <p class="muted">Agrega 1, 3 o más API keys (incluso en caliente mientras corre un PDF). Si una recibe 429, el pool rota automáticamente.</p>
+        </div>
+        <button id="closeProvidersBtn" class="btn-icon">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="providersList" class="providers-list"></div>
+
+        <form id="providerForm" class="provider-form">
+          <h3 id="providerFormTitle">Agregar nueva API Key / Proveedor</h3>
+          <input type="hidden" id="editProviderId" />
+
+          <div class="form-grid">
+            <div class="form-row">
+              <label for="provPreset">Plantilla rápida</label>
+              <select id="provPreset">
+                <option value="gemini">Google Gemini (gemini-2.5-flash)</option>
+                <option value="openai">OpenAI (gpt-4o-mini)</option>
+                <option value="openrouter">OpenRouter (google/gemini-2.5-flash)</option>
+                <option value="groq">Groq Vision (OpenAI compatible)</option>
+                <option value="anthropic">Anthropic Claude (claude-3-5-sonnet-latest)</option>
+                <option value="ollama">Ollama Local (http://localhost:11434/v1)</option>
+                <option value="mock">Mock Local (Sin API Key — Pruebas)</option>
+              </select>
+            </div>
+
+            <div class="form-row">
+              <label for="provName">Nombre identificador</label>
+              <input id="provName" type="text" placeholder="Ej: Gemini Key #1" required />
+            </div>
+
+            <div class="form-row">
+              <label for="provKind">Protocolo</label>
+              <select id="provKind">
+                <option value="gemini">Gemini API</option>
+                <option value="openai_compatible">OpenAI Compatible</option>
+                <option value="anthropic">Anthropic API</option>
+                <option value="mock">Mock Local</option>
+              </select>
+            </div>
+
+            <div class="form-row">
+              <label for="provModel">Modelo</label>
+              <input id="provModel" type="text" placeholder="gemini-2.5-flash" required />
+            </div>
+
+            <div class="form-row form-span-2">
+              <label for="provApiKey">API Key</label>
+              <input id="provApiKey" type="password" placeholder="Pega tu API key aquí (al editar, deja vacío para mantener la actual)" />
+            </div>
+
+            <div class="form-row form-span-2">
+              <label for="provBaseUrl">Base URL (opcional para endpoints compatibles o proxies)</label>
+              <input id="provBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+            </div>
+
+            <div class="form-row">
+              <label for="provConcurrency">Concurrencia máx. por key</label>
+              <input id="provConcurrency" type="number" min="1" max="32" value="2" />
+            </div>
+
+            <div class="form-row">
+              <label for="provRpm">Límite RPM (0 = sin límite)</label>
+              <input id="provRpm" type="number" min="0" max="10000" value="60" />
+            </div>
+
+            <div class="form-row">
+              <label for="provPriority">Prioridad (menor = primero)</label>
+              <input id="provPriority" type="number" min="1" max="100" value="10" />
+            </div>
+
+            <div class="form-row checkbox-align">
+              <label class="checkbox-label">
+                <input id="provEnabled" type="checkbox" checked />
+                Habilitado en el pool
+              </label>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" id="saveProviderBtn" class="btn btn-primary">Guardar proveedor</button>
+            <button type="button" id="cancelEditBtn" class="btn btn-secondary hidden">Cancelar edición</button>
+          </div>
+          <div id="providerFormError" class="inline-error hidden"></div>
+        </form>
+
+        <!-- External Client API Keys Section -->
+        <div class="provider-form" style="margin-top: 20px;">
+          <h3>API Keys del Sistema (para conectar otras vistas / clientes externos)</h3>
+          <p class="muted" style="margin: 0 0 10px 0;">
+            Expone este backend por REST + SSE (documentación OpenAPI en <a id="swaggerLink" href="http://127.0.0.1:8000/docs" target="_blank" style="color:#93c5fd;">/docs</a>).
+            Genera una API key aquí para autenticar futuras vistas externas enviando el header <code>X-API-Key</code>.
+          </p>
+          <div style="display:flex; gap:8px; margin-bottom:10px;">
+            <input id="clientKeyLabel" type="text" placeholder="Ej: Vista React / App Escritorio / CLI" style="flex:1;" />
+            <button type="button" id="createClientKeyBtn" class="btn btn-secondary">Generar API Key</button>
+          </div>
+          <div id="newClientKeyBanner" class="inline-success hidden"></div>
+          <div id="clientKeysList" class="providers-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
