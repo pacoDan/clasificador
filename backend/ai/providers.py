@@ -56,7 +56,7 @@ class AIProviderClient:
         adapter = self.registry.resolve(provider.kind)
         image_b64 = (
             await asyncio.to_thread(_encode_image_b64, image_path)
-            if image_path is not None and provider.kind != ProviderKind.MOCK
+            if image_path is not None and provider.kind not in {ProviderKind.MOCK, ProviderKind.LOCAL}
             else None
         )
         req = AIInvocationRequest(
@@ -69,10 +69,24 @@ class AIProviderClient:
         )
         try:
             return await adapter.invoke(self._http, provider, req, image_b64)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             raise ProviderTransientError(
                 f"[{provider.name}] Error de red/timeout: {exc}"
             ) from exc
+
+    async def test_provider(self, provider: AIProviderConfig) -> str:
+        """Perform a lightweight connectivity & credential check for one AI provider."""
+        if provider.kind == ProviderKind.LOCAL:
+            return "Motor local listo (no requiere API key)."
+        if provider.kind == ProviderKind.MOCK:
+            return "Mock local listo (demo sin costo)."
+        return await self.generate(
+            provider,
+            system_prompt="Responde únicamente con OK.",
+            user_prompt="Verificación de conexión. Responde solo OK.",
+            image_path=None,
+            role_label="healthcheck",
+        )
 
 
 __all__ = [

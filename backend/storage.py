@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -10,18 +11,27 @@ from pathlib import Path
 import aiosqlite
 
 from backend.config import Settings
+from backend.local_engine import detect_local_capabilities
 from backend.models import (
     AIProviderConfig,
     AIProviderCreate,
     AIProviderUpdate,
+    BatchItemStatus,
+    BatchStatus,
     ClientApiKeyCreated,
     ClientApiKeyPublic,
     ExecutionMode,
+    FolderBatchItemRecord,
+    FolderBatchRecord,
     JobRecord,
     JobStatus,
     PageRecord,
     PageStatus,
+    ProcessingConfig,
+    ProcessingConfigUpdate,
+    ProcessingMode,
     ProviderKind,
+    RecentMarkdownItem,
     utc_now_iso,
 )
 
@@ -47,6 +57,7 @@ class Storage:
         self.settings = settings
         self.db_path = settings.db_path
         self.jobs_dir = settings.jobs_dir
+        self.batches_dir = settings.batches_dir
         self._conn: aiosqlite.Connection | None = None
 
     async def init(self) -> None:
@@ -57,7 +68,7 @@ class Storage:
         await self._conn.execute("PRAGMA synchronous=NORMAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._create_schema()
-        await self._seed_initial_providers()
+        await self.sync_env_providers()
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -94,6 +105,7 @@ class Storage:
                 source_path TEXT NOT NULL,
                 output_markdown_path TEXT NOT NULL,
                 source_type TEXT NOT NULL DEFAULT 'pdf',
+                processing_mode TEXT NOT NULL DEFAULT 'ai_pool',
                 execution_mode TEXT NOT NULL DEFAULT 'pool',
                 dpi INTEGER NOT NULL DEFAULT 160,
                 total_pages INTEGER NOT NULL DEFAULT 0,
@@ -134,85 +146,207 @@ class Storage:
                 last_used_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS folder_batches (
+                id TEXT PRIMARY KEY,
+                folder_name TEXT NOT NULL,
+                source_folder_path TEXT NOT NULL,
+                output_folder_path TEXT NOT NULL,
+                is_local_disk_output INTEGER NOT NULL DEFAULT 1,
+                processing_mode TEXT NOT NULL DEFAULT 'local',
+                execution_mode TEXT NOT NULL DEFAULT 'pool',
+                dpi INTEGER NOT NULL DEFAULT 160,
+                local_ocr_enabled INTEGER NOT NULL DEFAULT 1,
+                local_include_ascii INTEGER NOT NULL DEFAULT 1,
+                queue_concurrency INTEGER NOT NULL DEFAULT 1,
+                total_files INTEGER NOT NULL DEFAULT 0,
+                completed_files INTEGER NOT NULL DEFAULT 0,
+                copied_md_files INTEGER NOT NULL DEFAULT 0,
+                failed_files INTEGER NOT NULL DEFAULT 0,
+                skipped_files INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS folder_batch_items (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                relative_path TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                output_relative_path TEXT NOT NULL,
+                output_path TEXT NOT NULL,
+                original_filename TEXT NOT NULL,
+                output_filename TEXT NOT NULL,
+                file_category TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                job_id TEXT,
+                processor_label TEXT,
+                markdown_preview TEXT NOT NULL DEFAULT '',
+                char_count INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY (batch_id) REFERENCES folder_batches(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_pages_job_status ON pages(job_id, status);
             CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_batches_created ON folder_batches(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_batch_items_order ON folder_batch_items(batch_id, order_index ASC);
+            CREATE INDEX IF NOT EXISTS idx_batch_items_completed ON folder_batch_items(completed_at DESC);
             """
         )
+        # Safe schema migration for pre-existing todos_a_md.db files missing processing_mode
+        cursor = await self.conn.execute("PRAGMA table_info(jobs)")
+        cols = {row["name"] for row in await cursor.fetchall()}
+        if "processing_mode" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE jobs ADD COLUMN processing_mode TEXT NOT NULL DEFAULT 'ai_pool'"
+            )
         await self.conn.commit()
 
-    async def _seed_initial_providers(self) -> None:
+    @staticmethod
+    def _clean_provider_api_key(kind: ProviderKind, raw_key: str) -> str:
+        cleaned = (raw_key or "").strip().strip('"').strip("'").strip()
+        if cleaned.lower().startswith("bearer "):
+            cleaned = cleaned[7:].strip()
+        if kind in {ProviderKind.GEMINI, ProviderKind.OPENAI_COMPATIBLE, ProviderKind.ANTHROPIC}:
+            if cleaned.startswith("tmd_"):
+                raise ValueError(
+                    "La clave ingresada comienza con 'tmd_', que corresponde a una Client API Key "
+                    "interna de Todos a MD (para vistas externas), no a una API key de proveedor de IA "
+                    "(Gemini, OpenAI, OpenRouter, Groq o Anthropic)."
+                )
+        return cleaned
+
+    async def sync_env_providers(
+        self,
+        settings: Settings | None = None,
+        *,
+        reenable_existing: bool = False,
+    ) -> dict[str, int]:
+        """Synchronize AI providers declared in `.env` / environment into SQLite.
+
+        Unlike one-time seeding, this always reconciles `.env` keys even if the
+        database already existed (for example with Mock Vision AI or older keys),
+        without duplicating existing providers or overwriting unrelated manual entries.
+        """
+        cfg = settings or self.settings
+        env_specs = cfg.configured_env_providers()
         existing = await self.list_providers()
-        if existing:
-            return
 
-        seeded = False
+        stats = {
+            "env_keys_found": len(env_specs),
+            "created": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "mock_disabled": 0,
+        }
 
-        def split_keys(raw: str) -> list[str]:
-            return [k.strip() for k in raw.split(",") if k.strip()]
+        if env_specs:
+            by_kind_and_key: dict[tuple[ProviderKind, str], AIProviderConfig] = {
+                (p.kind, p.api_key): p for p in existing if p.api_key
+            }
+            by_name_and_kind: dict[tuple[str, ProviderKind], AIProviderConfig] = {
+                (p.name, p.kind): p for p in existing
+            }
+            matched_ids: set[str] = set()
 
-        for idx, key in enumerate(split_keys(self.settings.gemini_api_keys), start=1):
-            await self.create_provider(
-                AIProviderCreate(
-                    name=f"Gemini Key #{idx}",
-                    kind=ProviderKind.GEMINI,
-                    model=self.settings.gemini_model,
-                    api_key=key,
-                    max_concurrency=2,
-                    rpm_limit=60,
-                    enabled=True,
-                    priority=10,
+            for spec in env_specs:
+                try:
+                    clean_key = self._clean_provider_api_key(spec.kind, spec.api_key)
+                except ValueError:
+                    continue
+
+                match = by_kind_and_key.get((spec.kind, clean_key))
+                if match is not None:
+                    matched_ids.add(match.id)
+                    is_env_managed = (
+                        match.name.endswith("(.env)")
+                        or match.name in {spec.name, spec.legacy_name}
+                    )
+                    patch: dict[str, object] = {}
+                    if is_env_managed:
+                        if match.name != spec.name:
+                            patch["name"] = spec.name
+                        if match.model != spec.model:
+                            patch["model"] = spec.model
+                        if match.base_url != spec.base_url:
+                            patch["base_url"] = spec.base_url
+                        if reenable_existing and not match.enabled:
+                            patch["enabled"] = True
+                    elif reenable_existing and not match.enabled:
+                        patch["enabled"] = True
+
+                    if patch:
+                        await self.update_provider(match.id, AIProviderUpdate(**patch))
+                        stats["updated"] += 1
+                    else:
+                        stats["unchanged"] += 1
+                    continue
+
+                slot_match = (
+                    by_name_and_kind.get((spec.name, spec.kind))
+                    or by_name_and_kind.get((spec.legacy_name, spec.kind))
                 )
-            )
-            seeded = True
+                if slot_match is not None and slot_match.id not in matched_ids:
+                    matched_ids.add(slot_match.id)
+                    await self.update_provider(
+                        slot_match.id,
+                        AIProviderUpdate(
+                            name=spec.name,
+                            model=spec.model,
+                            api_key=clean_key,
+                            base_url=spec.base_url,
+                            enabled=True,
+                        ),
+                    )
+                    stats["updated"] += 1
+                    continue
 
-        for idx, key in enumerate(split_keys(self.settings.openai_api_keys), start=1):
-            await self.create_provider(
-                AIProviderCreate(
-                    name=f"OpenAI Key #{idx}",
-                    kind=ProviderKind.OPENAI_COMPATIBLE,
-                    model=self.settings.openai_model,
-                    api_key=key,
-                    base_url="https://api.openai.com/v1",
-                    max_concurrency=2,
-                    rpm_limit=60,
-                    enabled=True,
-                    priority=20,
+                created = await self.create_provider(
+                    AIProviderCreate(
+                        name=spec.name,
+                        kind=spec.kind,
+                        model=spec.model,
+                        api_key=clean_key,
+                        base_url=spec.base_url,
+                        max_concurrency=spec.max_concurrency,
+                        rpm_limit=spec.rpm_limit,
+                        enabled=True,
+                        priority=spec.priority,
+                    )
                 )
-            )
-            seeded = True
+                matched_ids.add(created.id)
+                by_kind_and_key[(created.kind, created.api_key)] = created
+                by_name_and_kind[(created.name, created.kind)] = created
+                stats["created"] += 1
 
-        for idx, key in enumerate(split_keys(self.settings.openrouter_api_keys), start=1):
-            await self.create_provider(
-                AIProviderCreate(
-                    name=f"OpenRouter Key #{idx}",
-                    kind=ProviderKind.OPENAI_COMPATIBLE,
-                    model=self.settings.openrouter_model,
-                    api_key=key,
-                    base_url="https://openrouter.ai/api/v1",
-                    max_concurrency=2,
-                    rpm_limit=60,
-                    enabled=True,
-                    priority=30,
-                )
-            )
-            seeded = True
+            # When real `.env` keys are active, disable the default demo Mock provider
+            # so requests are routed to the user's real API keys.
+            for prov in existing:
+                if (
+                    prov.kind == ProviderKind.MOCK
+                    and prov.enabled
+                    and prov.name == "Mock Vision AI (Demo Local)"
+                ):
+                    await self.update_provider(prov.id, AIProviderUpdate(enabled=False))
+                    stats["mock_disabled"] += 1
 
-        for idx, key in enumerate(split_keys(self.settings.anthropic_api_keys), start=1):
-            await self.create_provider(
-                AIProviderCreate(
-                    name=f"Anthropic Key #{idx}",
-                    kind=ProviderKind.ANTHROPIC,
-                    model=self.settings.anthropic_model,
-                    api_key=key,
-                    max_concurrency=2,
-                    rpm_limit=50,
-                    enabled=True,
-                    priority=25,
-                )
-            )
-            seeded = True
+            return stats
 
-        if not seeded:
+        if not existing:
             # Seed a local zero-cost mock provider so the system works out of the box
             # before the user adds real Gemini / OpenAI / OpenRouter / Anthropic keys.
             await self.create_provider(
@@ -228,6 +362,9 @@ class Storage:
                     priority=99,
                 )
             )
+            stats["created"] += 1
+
+        return stats
 
     # ── Job paths ──────────────────────────────────────────────────────────────
 
@@ -260,12 +397,13 @@ class Storage:
         return self._row_to_provider(row) if row else None
 
     async def create_provider(self, payload: AIProviderCreate) -> AIProviderConfig:
+        clean_key = self._clean_provider_api_key(payload.kind, payload.api_key)
         provider = AIProviderConfig(
             id=uuid.uuid4().hex[:12],
             name=payload.name.strip(),
             kind=payload.kind,
             model=payload.model.strip(),
-            api_key=payload.api_key.strip(),
+            api_key=clean_key,
             base_url=payload.base_url.strip(),
             max_concurrency=payload.max_concurrency,
             rpm_limit=payload.rpm_limit,
@@ -304,10 +442,20 @@ class Storage:
             return None
 
         updates = payload.model_dump(exclude_unset=True)
+        target_kind = ProviderKind(updates.get("kind", current.kind))
         # Keep existing API key if UI sends empty/None during an edit that didn't touch key
-        if "api_key" in updates and (updates["api_key"] is None or updates["api_key"] == ""):
-            if current.kind != ProviderKind.MOCK:
-                updates.pop("api_key", None)
+        if "api_key" in updates:
+            raw_key = updates["api_key"]
+            if raw_key is None or str(raw_key).strip() == "":
+                if target_kind not in {ProviderKind.MOCK, ProviderKind.LOCAL}:
+                    updates.pop("api_key", None)
+                else:
+                    updates["api_key"] = ""
+            else:
+                updates["api_key"] = self._clean_provider_api_key(target_kind, str(raw_key))
+        for str_field in ("name", "model", "base_url"):
+            if str_field in updates and updates[str_field] is not None:
+                updates[str_field] = str(updates[str_field]).strip()
 
         updated_data = current.model_dump()
         updated_data.update(updates)
@@ -370,6 +518,7 @@ class Storage:
         execution_mode: ExecutionMode,
         dpi: int,
         total_pages: int,
+        processing_mode: ProcessingMode = ProcessingMode.AI_POOL,
     ) -> JobRecord:
         stem = Path(original_filename).stem or "documento"
         output_filename = f"{stem}.md"
@@ -383,6 +532,7 @@ class Storage:
             source_path=str(source_path),
             output_markdown_path=str(output_md_path),
             source_type=source_type,
+            processing_mode=processing_mode,
             execution_mode=execution_mode,
             dpi=dpi,
             total_pages=total_pages,
@@ -395,10 +545,10 @@ class Storage:
             """
             INSERT INTO jobs (
                 id, original_filename, output_filename, source_path, output_markdown_path,
-                source_type, execution_mode, dpi, total_pages, rendered_pages,
+                source_type, processing_mode, execution_mode, dpi, total_pages, rendered_pages,
                 completed_pages, failed_pages, status, error_message,
                 created_at, updated_at, finished_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?, ?, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?, ?, NULL)
             """,
             (
                 job.id,
@@ -407,6 +557,7 @@ class Storage:
                 job.source_path,
                 job.output_markdown_path,
                 job.source_type,
+                job.processing_mode.value,
                 job.execution_mode.value,
                 job.dpi,
                 job.total_pages,
@@ -572,6 +723,7 @@ class Storage:
         return await self.get_page(job_id, page_number)
 
     def _row_to_job(self, row: aiosqlite.Row) -> JobRecord:
+        raw_pm = row["processing_mode"] if "processing_mode" in row.keys() else "ai_pool"
         return JobRecord(
             id=row["id"],
             original_filename=row["original_filename"],
@@ -579,6 +731,7 @@ class Storage:
             source_path=row["source_path"],
             output_markdown_path=row["output_markdown_path"],
             source_type=row["source_type"],
+            processing_mode=ProcessingMode(raw_pm or "ai_pool"),
             execution_mode=ExecutionMode(row["execution_mode"]),
             dpi=row["dpi"],
             total_pages=row["total_pages"],
@@ -690,3 +843,445 @@ class Storage:
         )
         await self.conn.commit()
         return True
+
+    # ── Persisted Processing Settings (Local PC vs API Keys) ──────────────────
+
+    async def get_processing_config(self) -> ProcessingConfig:
+        cursor = await self.conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'processing_config'"
+        )
+        row = await cursor.fetchone()
+        data: dict[str, object] = {}
+        if row is not None:
+            try:
+                data = json.loads(row["value"])
+            except Exception:
+                data = {}
+        cfg = ProcessingConfig(
+            processing_mode=ProcessingMode(str(data.get("processing_mode", "local"))),
+            local_ocr_enabled=bool(data.get("local_ocr_enabled", True)),
+            local_include_ascii=bool(data.get("local_include_ascii", True)),
+            folder_queue_concurrency=int(data.get("folder_queue_concurrency", 1)),
+            default_dpi=int(data.get("default_dpi", self.settings.pdf_render_dpi)),
+            capabilities=detect_local_capabilities(),
+        )
+        return cfg
+
+    async def update_processing_config(
+        self, payload: ProcessingConfigUpdate
+    ) -> ProcessingConfig:
+        current = await self.get_processing_config()
+        updates = payload.model_dump(exclude_unset=True)
+        merged = current.model_dump(exclude={"capabilities"})
+        merged.update(updates)
+        updated = ProcessingConfig(**merged, capabilities=detect_local_capabilities())
+        serialized = json.dumps(updated.model_dump(mode="json", exclude={"capabilities"}))
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('processing_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (serialized, now),
+        )
+        await self.conn.commit()
+        return updated
+
+    # ── Folder Batches & Ordered Message Queue Persistence ────────────────────
+
+    def batch_dir(self, batch_id: str) -> Path:
+        return self.batches_dir / batch_id
+
+    async def create_folder_batch(
+        self,
+        *,
+        batch_id: str,
+        folder_name: str,
+        source_folder_path: str,
+        output_folder_path: str,
+        is_local_disk_output: bool,
+        processing_mode: ProcessingMode,
+        execution_mode: ExecutionMode,
+        dpi: int,
+        local_ocr_enabled: bool,
+        local_include_ascii: bool,
+        queue_concurrency: int,
+        items: list[FolderBatchItemRecord],
+    ) -> FolderBatchRecord:
+        now = utc_now_iso()
+        skipped_count = sum(1 for it in items if it.status == BatchItemStatus.SKIPPED)
+        batch = FolderBatchRecord(
+            id=batch_id,
+            folder_name=folder_name,
+            source_folder_path=source_folder_path,
+            output_folder_path=output_folder_path,
+            is_local_disk_output=is_local_disk_output,
+            processing_mode=processing_mode,
+            execution_mode=execution_mode,
+            dpi=dpi,
+            local_ocr_enabled=local_ocr_enabled,
+            local_include_ascii=local_include_ascii,
+            queue_concurrency=queue_concurrency,
+            total_files=len(items),
+            completed_files=0,
+            copied_md_files=0,
+            failed_files=0,
+            skipped_files=skipped_count,
+            status=BatchStatus.QUEUED,
+            created_at=now,
+            updated_at=now,
+        )
+
+        await self.conn.execute(
+            """
+            INSERT INTO folder_batches (
+                id, folder_name, source_folder_path, output_folder_path, is_local_disk_output,
+                processing_mode, execution_mode, dpi, local_ocr_enabled, local_include_ascii,
+                queue_concurrency, total_files, completed_files, copied_md_files, failed_files,
+                skipped_files, status, error_message, created_at, updated_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, NULL, ?, ?, NULL)
+            """,
+            (
+                batch.id,
+                batch.folder_name,
+                batch.source_folder_path,
+                batch.output_folder_path,
+                1 if batch.is_local_disk_output else 0,
+                batch.processing_mode.value,
+                batch.execution_mode.value,
+                batch.dpi,
+                1 if batch.local_ocr_enabled else 0,
+                1 if batch.local_include_ascii else 0,
+                batch.queue_concurrency,
+                batch.total_files,
+                batch.skipped_files,
+                batch.status.value,
+                batch.created_at,
+                batch.updated_at,
+            ),
+        )
+
+        if items:
+            await self.conn.executemany(
+                """
+                INSERT INTO folder_batch_items (
+                    id, batch_id, order_index, relative_path, source_path,
+                    output_relative_path, output_path, original_filename, output_filename,
+                    file_category, status, job_id, processor_label, markdown_preview,
+                    char_count, duration_ms, error_message, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        it.id,
+                        it.batch_id,
+                        it.order_index,
+                        it.relative_path,
+                        it.source_path,
+                        it.output_relative_path,
+                        it.output_path,
+                        it.original_filename,
+                        it.output_filename,
+                        it.file_category,
+                        it.status.value,
+                        it.job_id,
+                        it.processor_label,
+                        it.markdown_preview,
+                        it.char_count,
+                        it.duration_ms,
+                        it.error_message,
+                        it.created_at,
+                        it.updated_at,
+                        it.completed_at,
+                    )
+                    for it in items
+                ],
+            )
+        await self.conn.commit()
+        return batch
+
+    async def list_folder_batches(self, limit: int = 30) -> list[FolderBatchRecord]:
+        cursor = await self.conn.execute(
+            "SELECT * FROM folder_batches ORDER BY created_at DESC LIMIT ?", (limit,)
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_batch(row) for row in rows]
+
+    async def get_folder_batch(self, batch_id: str) -> FolderBatchRecord | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM folder_batches WHERE id = ?", (batch_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_batch(row) if row else None
+
+    async def list_batch_items(self, batch_id: str) -> list[FolderBatchItemRecord]:
+        cursor = await self.conn.execute(
+            "SELECT * FROM folder_batch_items WHERE batch_id = ? ORDER BY order_index ASC",
+            (batch_id,),
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_batch_item(row) for row in rows]
+
+    async def get_batch_item(self, item_id: str) -> FolderBatchItemRecord | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM folder_batch_items WHERE id = ?", (item_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_batch_item(row) if row else None
+
+    async def update_batch_status(
+        self,
+        batch_id: str,
+        status: BatchStatus,
+        error_message: str | None = None,
+        finished: bool = False,
+    ) -> FolderBatchRecord | None:
+        now = utc_now_iso()
+        if finished:
+            await self.conn.execute(
+                """
+                UPDATE folder_batches
+                SET status = ?, error_message = ?, updated_at = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (status.value, error_message, now, now, batch_id),
+            )
+        else:
+            await self.conn.execute(
+                """
+                UPDATE folder_batches
+                SET status = ?, error_message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status.value, error_message, now, batch_id),
+            )
+        await self.conn.commit()
+        return await self.get_folder_batch(batch_id)
+
+    async def update_batch_item(
+        self,
+        item_id: str,
+        *,
+        status: BatchItemStatus | None = None,
+        job_id: str | None = None,
+        processor_label: str | None = None,
+        markdown_preview: str | None = None,
+        char_count: int | None = None,
+        duration_ms: int | None = None,
+        error_message: str | None = None,
+        clear_error: bool = False,
+        completed: bool = False,
+    ) -> FolderBatchItemRecord | None:
+        now = utc_now_iso()
+        fields: list[str] = ["updated_at = ?"]
+        values: list[object] = [now]
+
+        if status is not None:
+            fields.append("status = ?")
+            values.append(status.value)
+        if job_id is not None:
+            fields.append("job_id = ?")
+            values.append(job_id)
+        if processor_label is not None:
+            fields.append("processor_label = ?")
+            values.append(processor_label)
+        if markdown_preview is not None:
+            fields.append("markdown_preview = ?")
+            values.append(markdown_preview)
+        if char_count is not None:
+            fields.append("char_count = ?")
+            values.append(char_count)
+        if duration_ms is not None:
+            fields.append("duration_ms = ?")
+            values.append(duration_ms)
+        if clear_error:
+            fields.append("error_message = NULL")
+        elif error_message is not None:
+            fields.append("error_message = ?")
+            values.append(error_message)
+        if completed:
+            fields.append("completed_at = ?")
+            values.append(now)
+
+        values.append(item_id)
+        await self.conn.execute(
+            f"UPDATE folder_batch_items SET {', '.join(fields)} WHERE id = ?",
+            values,
+        )
+        await self.conn.commit()
+        return await self.get_batch_item(item_id)
+
+    async def refresh_batch_counters(self, batch_id: str) -> FolderBatchRecord | None:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE folder_batches
+            SET
+                completed_files = (
+                    SELECT COUNT(*) FROM folder_batch_items
+                    WHERE batch_id = ? AND status IN ('done', 'copied_md')
+                ),
+                copied_md_files = (
+                    SELECT COUNT(*) FROM folder_batch_items
+                    WHERE batch_id = ? AND status = 'copied_md'
+                ),
+                failed_files = (
+                    SELECT COUNT(*) FROM folder_batch_items
+                    WHERE batch_id = ? AND status = 'error'
+                ),
+                skipped_files = (
+                    SELECT COUNT(*) FROM folder_batch_items
+                    WHERE batch_id = ? AND status = 'skipped'
+                ),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (batch_id, batch_id, batch_id, batch_id, now, batch_id),
+        )
+        await self.conn.commit()
+        return await self.get_folder_batch(batch_id)
+
+    def _row_to_batch(self, row: aiosqlite.Row) -> FolderBatchRecord:
+        return FolderBatchRecord(
+            id=row["id"],
+            folder_name=row["folder_name"],
+            source_folder_path=row["source_folder_path"],
+            output_folder_path=row["output_folder_path"],
+            is_local_disk_output=bool(row["is_local_disk_output"]),
+            processing_mode=ProcessingMode(row["processing_mode"]),
+            execution_mode=ExecutionMode(row["execution_mode"]),
+            dpi=row["dpi"],
+            local_ocr_enabled=bool(row["local_ocr_enabled"]),
+            local_include_ascii=bool(row["local_include_ascii"]),
+            queue_concurrency=row["queue_concurrency"],
+            total_files=row["total_files"],
+            completed_files=row["completed_files"],
+            copied_md_files=row["copied_md_files"],
+            failed_files=row["failed_files"],
+            skipped_files=row["skipped_files"],
+            status=BatchStatus(row["status"]),
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def _row_to_batch_item(self, row: aiosqlite.Row) -> FolderBatchItemRecord:
+        return FolderBatchItemRecord(
+            id=row["id"],
+            batch_id=row["batch_id"],
+            order_index=row["order_index"],
+            relative_path=row["relative_path"],
+            source_path=row["source_path"],
+            output_relative_path=row["output_relative_path"],
+            output_path=row["output_path"],
+            original_filename=row["original_filename"],
+            output_filename=row["output_filename"],
+            file_category=row["file_category"],
+            status=BatchItemStatus(row["status"]),
+            job_id=row["job_id"],
+            processor_label=row["processor_label"],
+            markdown_preview=row["markdown_preview"],
+            char_count=row["char_count"],
+            duration_ms=row["duration_ms"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            completed_at=row["completed_at"],
+        )
+
+    # ── Recent Converted Markdown Feed (Quick-Look Review) ────────────────────
+
+    async def list_recent_markdown(self, limit: int = 30) -> list[RecentMarkdownItem]:
+        results: list[RecentMarkdownItem] = []
+
+        # 1. Recently completed folder batch items
+        cursor = await self.conn.execute(
+            """
+            SELECT i.*, b.folder_name
+            FROM folder_batch_items i
+            JOIN folder_batches b ON b.id = i.batch_id
+            WHERE i.status IN ('done', 'copied_md')
+            ORDER BY COALESCE(i.completed_at, i.updated_at) DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        for row in await cursor.fetchall():
+            results.append(
+                RecentMarkdownItem(
+                    id=row["id"],
+                    source_kind="batch_item",
+                    batch_id=row["batch_id"],
+                    job_id=row["job_id"],
+                    folder_name=row["folder_name"],
+                    order_index=row["order_index"],
+                    original_filename=row["original_filename"],
+                    output_filename=row["output_filename"],
+                    relative_path=row["relative_path"],
+                    output_relative_path=row["output_relative_path"],
+                    output_path=row["output_path"],
+                    file_category=row["file_category"],
+                    status=row["status"],
+                    processor_label=row["processor_label"] or "",
+                    snippet=row["markdown_preview"] or "",
+                    char_count=row["char_count"] or 0,
+                    duration_ms=row["duration_ms"],
+                    completed_at=row["completed_at"] or row["updated_at"],
+                )
+            )
+
+        # 2. Recently completed single-file jobs (not already linked as a batch item)
+        cursor_jobs = await self.conn.execute(
+            """
+            SELECT j.*
+            FROM jobs j
+            WHERE j.status IN ('completed', 'completed_with_errors')
+              AND j.completed_pages > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM folder_batch_items i WHERE i.job_id = j.id
+              )
+            ORDER BY COALESCE(j.finished_at, j.updated_at) DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        for row in await cursor_jobs.fetchall():
+            out_path = Path(row["output_markdown_path"])
+            snippet = ""
+            char_count = 0
+            if out_path.exists():
+                try:
+                    raw = out_path.read_text(encoding="utf-8", errors="replace")
+                    char_count = len(raw)
+                    snippet = raw.strip()[:500]
+                except Exception:
+                    pass
+            raw_pm = row["processing_mode"] if "processing_mode" in row.keys() else "ai_pool"
+            proc_label = "Procesamiento Local (PC)" if raw_pm == "local" else f"IA Pool ({row['execution_mode']})"
+            results.append(
+                RecentMarkdownItem(
+                    id=f"job-{row['id']}",
+                    source_kind="job",
+                    batch_id=None,
+                    job_id=row["id"],
+                    folder_name=None,
+                    order_index=None,
+                    original_filename=row["original_filename"],
+                    output_filename=row["output_filename"],
+                    relative_path=row["original_filename"],
+                    output_relative_path=row["output_filename"],
+                    output_path=row["output_markdown_path"],
+                    file_category=row["source_type"],
+                    status=row["status"],
+                    processor_label=proc_label,
+                    snippet=snippet,
+                    char_count=char_count,
+                    duration_ms=None,
+                    completed_at=row["finished_at"] or row["updated_at"],
+                )
+            )
+
+        results.sort(key=lambda r: r.completed_at, reverse=True)
+        return results[:limit]

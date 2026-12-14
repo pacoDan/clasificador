@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Todos a MD — PDF a Markdown + PlantUML + ASCII</title>
+  <title>Todos a MD — Carpetas, PDFs, Docs e Imágenes a Markdown (Local PC + APIs)</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -12,12 +12,14 @@
       <div class="brand-logo">MD</div>
       <div>
         <h1>Todos a MD</h1>
-        <p class="subtitle">Pipeline asíncrono por página · PlantUML + Arte ASCII · Orden garantizado 1..N</p>
+        <p class="subtitle">Procesamiento Local (PC) o API Keys · Carpetas con cola ordenada · Estructura espejada _md</p>
       </div>
     </div>
     <div class="topbar-actions">
-      <span id="poolBadge" class="badge badge-neutral">Cargando pool IA...</span>
-      <button id="openProvidersBtn" class="btn btn-secondary">API Keys &amp; IAs</button>
+      <span id="modeBadge" class="badge badge-local">Motor Local (PC)</span>
+      <span id="poolBadge" class="badge badge-neutral">Cargando pool...</span>
+      <button id="showRecentBtn" class="btn btn-secondary">Recientes .md (<span id="recentCountBadge">0</span>)</button>
+      <button id="openProvidersBtn" class="btn btn-secondary">Configuración &amp; API Keys</button>
     </div>
   </header>
 
@@ -25,65 +27,247 @@
     <!-- Left Sidebar -->
     <aside class="sidebar">
       <section class="card">
-        <h2>Subir Documento</h2>
-        <div id="dropzone" class="dropzone" tabindex="0">
-          <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif" hidden />
-          <div class="dropzone-icon">PDF</div>
-          <div id="dropzoneLabel" class="dropzone-text">
-            Arrastra un <strong>.pdf</strong> o imagen aquí<br />
-            <span>o haz clic para seleccionar</span>
-          </div>
+        <div class="segmented" role="tablist">
+          <button id="modeTabFolder" class="seg-btn active" data-input-mode="folder">Carpeta (Cola)</button>
+          <button id="modeTabFile" class="seg-btn" data-input-mode="file">Archivo individual</button>
         </div>
 
+        <!-- Shared Processing Engine Selector -->
         <div class="form-row">
-          <label for="executionMode">Estrategia IA</label>
+          <label for="processingModeSelect">Motor de procesamiento</label>
+          <select id="processingModeSelect">
+            <option value="local" selected>Procesamiento Local (PC — Sin API Keys)</option>
+            <option value="ai_pool">Pool de API Keys (IA en la nube / Ollama)</option>
+          </select>
+        </div>
+
+        <!-- Local PC quick options -->
+        <div id="localOptionsBox" class="options-box">
+          <label class="checkbox-label">
+            <input id="localOcrChk" type="checkbox" checked />
+            OCR local en imágenes y PDFs escaneados
+          </label>
+          <label class="checkbox-label">
+            <input id="localAsciiChk" type="checkbox" checked />
+            Incluir vista previa ASCII para imágenes/gráficos
+          </label>
+        </div>
+
+        <!-- AI Pool quick options -->
+        <div id="aiOptionsBox" class="form-row hidden">
+          <label for="executionMode">Estrategia IA (API Keys)</label>
           <select id="executionMode">
             <option value="pool">Pool Paralelo (1..N IAs — Más rápido)</option>
             <option value="specialist_3ai">Pipeline 3 IAs por Página (OCR + PlantUML/ASCII + Unificador)</option>
           </select>
         </div>
 
-        <div class="form-row">
-          <label for="dpiSelect">Resolución PNG (DPI)</label>
-          <select id="dpiSelect">
-            <option value="120">120 DPI (Ultra rápido)</option>
-            <option value="160" selected>160 DPI (Recomendado)</option>
-            <option value="220">220 DPI (Alta nitidez / diagramas finos)</option>
-          </select>
+        <!-- FOLDER INPUT PANEL -->
+        <div id="folderInputPanel">
+          <div class="form-row">
+            <label for="folderPathInput">Carpeta de origen en tu PC</label>
+            <div class="input-with-btn">
+              <input id="folderPathInput" type="text" placeholder="Ej: C:\Users\...\eco_carpeta" />
+              <button id="pickFolderBtn" type="button" class="btn btn-secondary btn-sm" title="Abrir explorador de carpetas del PC">Elegir…</button>
+            </div>
+          </div>
+
+          <div id="folderOutputHint" class="output-path-hint hidden">
+            <span class="hint-label">Carpeta resultante automática:</span>
+            <code id="folderOutputPreview"></code>
+          </div>
+
+          <div class="form-row-inline">
+            <div class="form-row">
+              <label for="folderConcurrencySelect">Cola de mensajes</label>
+              <select id="folderConcurrencySelect">
+                <option value="1" selected>1 a la vez (orden estricto)</option>
+                <option value="2">2 en paralelo</option>
+                <option value="3">3 en paralelo</option>
+                <option value="4">4 en paralelo</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="dpiSelect">Resolución DPI</label>
+              <select id="dpiSelect">
+                <option value="120">120 DPI</option>
+                <option value="160" selected>160 DPI</option>
+                <option value="220">220 DPI</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button id="scanFolderBtn" type="button" class="btn btn-secondary">Escanear</button>
+            <button id="startFolderBtn" type="button" class="btn btn-primary" style="flex:1;">Procesar carpeta</button>
+          </div>
+
+          <div id="scanSummaryBox" class="scan-summary hidden"></div>
+
+          <div class="divider-or"><span>o subir carpeta desde el navegador</span></div>
+
+          <input id="browserFolderInput" type="file" webkitdirectory directory multiple hidden />
+          <button id="browserFolderBtn" type="button" class="btn btn-secondary btn-full btn-sm">
+            Subir carpeta vía navegador (genera _md.zip)
+          </button>
+          <div id="folderError" class="inline-error hidden"></div>
         </div>
 
-        <button id="startJobBtn" class="btn btn-primary btn-full" disabled>
-          Procesar documento
-        </button>
-        <div id="uploadError" class="inline-error hidden"></div>
+        <!-- SINGLE FILE INPUT PANEL -->
+        <div id="fileInputPanel" class="hidden">
+          <div id="dropzone" class="dropzone" tabindex="0">
+            <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif,.gif,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.html,.htm,.txt,.rtf,.json,.xml,.yaml,.yml,.md,.svg,.mp3,.wav,.m4a,.mp4,.mkv,.mov,.webm" hidden />
+            <div class="dropzone-icon">ARCHIVO</div>
+            <div id="dropzoneLabel" class="dropzone-text">
+              Arrastra un <strong>PDF, Doc, Imagen, Media o .md</strong><br />
+              <span>o haz clic para seleccionar</span>
+            </div>
+          </div>
+
+          <button id="startJobBtn" class="btn btn-primary btn-full" disabled>
+            Procesar documento
+          </button>
+          <div id="uploadError" class="inline-error hidden"></div>
+        </div>
       </section>
 
+      <!-- History Sidebar (Batches + Single Jobs) -->
       <section class="card jobs-card">
         <div class="card-header-row">
-          <h2>Documentos</h2>
-          <button id="refreshJobsBtn" class="btn-icon" title="Actualizar lista">↻</button>
+          <div class="mini-tabs">
+            <button id="histTabBatches" class="mini-tab active" data-hist="batches">Carpetas</button>
+            <button id="histTabJobs" class="mini-tab" data-hist="jobs">Archivos</button>
+          </div>
+          <button id="refreshAllBtn" class="btn-icon" title="Actualizar listas">↻</button>
         </div>
-        <div id="jobsList" class="jobs-list">
-          <div class="empty-hint">Todavía no hay trabajos procesados.</div>
+
+        <div id="batchesList" class="jobs-list">
+          <div class="empty-hint">Todavía no hay carpetas procesadas.</div>
+        </div>
+
+        <div id="jobsList" class="jobs-list hidden">
+          <div class="empty-hint">Todavía no hay archivos individuales.</div>
         </div>
       </section>
     </aside>
 
-    <!-- Main Viewer -->
+    <!-- Main Workspace -->
     <section class="workspace">
-      <div id="emptyWorkspace" class="empty-workspace">
-        <h2>Listo para convertir tu PDF en Markdown en tiempo real</h2>
-        <p>
-          Cada página se rasteriza a PNG con <strong>PyMuPDF</strong> y se envía de forma asíncrona a tus API keys configuradas.
-          Los diagramas UML se convierten a <strong>PlantUML</strong> y los demás gráficos/fotos a <strong>arte ASCII</strong>.
-        </p>
-        <p class="muted">
-          No necesitas esperar a que termine el documento completo: las páginas van apareciendo en vivo manteniendo siempre el orden exacto <strong>1..N</strong>.
-        </p>
+      <!-- 1. RECENT CONVERTED MARKDOWN QUICK-LOOK WORKSPACE -->
+      <div id="recentWorkspace" class="recent-workspace">
+        <div class="card">
+          <div class="recent-header">
+            <div>
+              <h2>Contenidos recientes pasados a .md (Vistazo Rápido)</h2>
+              <p class="muted" style="margin:2px 0 0;">
+                Revisa al instante cada documento convertido (localmente o por IA). Los archivos <code>.md</code> originales se conservan intactos y en su orden exacto.
+              </p>
+            </div>
+            <div class="recent-controls">
+              <input id="recentSearchInput" type="text" placeholder="Filtrar por nombre, carpeta o contenido..." />
+              <span id="recentLiveDot" class="live-dot">En vivo</span>
+              <button id="refreshRecentBtn" class="btn btn-secondary btn-sm">↻ Actualizar</button>
+            </div>
+          </div>
+
+          <div id="recentGrid" class="recent-grid">
+            <div class="empty-hint">Aún no hay archivos convertidos a .md. Selecciona una carpeta o archivo en el panel izquierdo para comenzar.</div>
+          </div>
+        </div>
+
+        <!-- Inline Quick-Look Preview Panel -->
+        <div id="quickLookCard" class="card hidden">
+          <div class="job-title-row">
+            <div>
+              <h2 id="quickLookTitle">documento.md</h2>
+              <div id="quickLookMeta" class="job-meta"></div>
+            </div>
+            <div class="job-actions">
+              <button id="quickLookCopyBtn" class="btn btn-secondary btn-sm">Copiar .md</button>
+              <a id="quickLookDownloadBtn" class="btn btn-primary btn-sm" href="#" download>Descargar .md</a>
+              <button id="closeQuickLookBtn" class="btn btn-secondary btn-sm">Cerrar vista</button>
+            </div>
+          </div>
+          <div class="viewer-toolbar" style="margin-top:12px;">
+            <div class="tabs">
+              <button class="tab active" data-qtab="rendered">Vista Markdown</button>
+              <button class="tab" data-qtab="raw">Código crudo .md</button>
+            </div>
+            <span id="quickLookPath" class="muted mono-small"></span>
+          </div>
+          <div id="quickLookRendered" class="tab-panel markdown-body quicklook-body"></div>
+          <div id="quickLookRaw" class="tab-panel hidden">
+            <pre id="quickLookRawPre" class="raw-pre"></pre>
+          </div>
+        </div>
       </div>
 
+      <!-- 2. FOLDER BATCH QUEUE WORKSPACE -->
+      <div id="batchWorkspace" class="job-workspace hidden">
+        <div class="card job-header">
+          <div class="job-title-row">
+            <div>
+              <h2 id="batchTitle">eco_carpeta → eco_carpeta_md</h2>
+              <div id="batchMeta" class="job-meta"></div>
+              <div id="batchOutputPathRow" class="batch-output-row"></div>
+            </div>
+            <div class="job-actions">
+              <button id="openOutputFolderBtn" class="btn btn-primary">Abrir carpeta _md</button>
+              <a id="downloadBatchZipBtn" class="btn btn-secondary" href="#" download>Descargar _md.zip</a>
+              <button id="cancelBatchBtn" class="btn btn-danger hidden">Cancelar cola</button>
+            </div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-bar">
+              <div id="batchProgressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-stats">
+              <span id="batchProgressText">0 / 0 archivos</span>
+              <span id="batchLiveIndicator" class="live-dot hidden">Cola en vivo (SSE)</span>
+            </div>
+          </div>
+
+          <div id="batchCounters" class="batch-counters"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <h2>Cola ordenada de documentos (respeta carpetas y orden original)</h2>
+            <input id="batchFilterInput" type="text" placeholder="Buscar archivo en la cola..." style="width:240px;" />
+          </div>
+          <div id="batchItemsList" class="batch-items-list"></div>
+        </div>
+
+        <!-- Batch Item Quick Review Viewer -->
+        <div id="batchPreviewCard" class="card hidden">
+          <div class="job-title-row">
+            <div>
+              <h2 id="batchPreviewTitle">archivo.md</h2>
+              <div id="batchPreviewMeta" class="job-meta"></div>
+            </div>
+            <div class="job-actions">
+              <button id="batchPreviewCopyBtn" class="btn btn-secondary btn-sm">Copiar .md</button>
+              <a id="batchPreviewDownloadBtn" class="btn btn-primary btn-sm" href="#" download>Descargar .md</a>
+              <button id="closeBatchPreviewBtn" class="btn btn-secondary btn-sm">Ocultar</button>
+            </div>
+          </div>
+          <div class="viewer-toolbar" style="margin-top:12px;">
+            <div class="tabs">
+              <button class="tab active" data-btab="rendered">Vista Markdown</button>
+              <button class="tab" data-btab="raw">Código .md</button>
+            </div>
+            <span id="batchPreviewPath" class="muted mono-small"></span>
+          </div>
+          <div id="batchPreviewRendered" class="tab-panel markdown-body quicklook-body"></div>
+          <div id="batchPreviewRaw" class="tab-panel hidden">
+            <pre id="batchPreviewRawPre" class="raw-pre"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. SINGLE DOCUMENT JOB WORKSPACE -->
       <div id="jobWorkspace" class="job-workspace hidden">
-        <!-- Job header & progress -->
         <div class="card job-header">
           <div class="job-title-row">
             <div>
@@ -107,13 +291,12 @@
             </div>
           </div>
 
-          <!-- Ordered Page Slots 1..N -->
           <div class="slots-header">
             <span class="slots-label">Orden de páginas (1..N) — haz clic para inspeccionar:</span>
             <div class="slots-legend">
               <span><i class="dot dot-pending"></i>Pendiente</span>
               <span><i class="dot dot-queued"></i>En cola</span>
-              <span><i class="dot dot-processing"></i>Procesando IA</span>
+              <span><i class="dot dot-processing"></i>Procesando</span>
               <span><i class="dot dot-done"></i>Lista</span>
               <span><i class="dot dot-error"></i>Error</span>
             </div>
@@ -121,7 +304,6 @@
           <div id="pageSlots" class="page-slots"></div>
         </div>
 
-        <!-- View Tabs -->
         <div class="card viewer-card">
           <div class="viewer-toolbar">
             <div class="tabs">
@@ -159,7 +341,7 @@
                 <h3>Imagen PNG Rasterizada</h3>
                 <div class="image-frame">
                   <img id="compareImage" alt="Página rasterizada" />
-                  <div id="compareImageEmpty" class="empty-hint hidden">Imagen aún no renderizada.</div>
+                  <div id="compareImageEmpty" class="empty-hint hidden">Imagen aún no renderizada o documento convertido directamente.</div>
                 </div>
               </div>
               <div class="compare-pane">
@@ -173,30 +355,78 @@
     </section>
   </main>
 
-  <!-- Modal: Providers & API Keys Manager -->
+  <!-- Modal: Processing Settings + Providers & API Keys Manager -->
   <div id="providersModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-backdrop" id="modalBackdrop"></div>
     <div class="modal-content">
       <div class="modal-header">
         <div>
-          <h2>Proveedores de IA &amp; Pool de API Keys</h2>
-          <p class="muted">Agrega 1, 3 o más API keys (incluso en caliente mientras corre un PDF). Si una recibe 429, el pool rota automáticamente.</p>
+          <h2>Configuración Local (PC) · Proveedores de IA &amp; API Keys</h2>
+          <p class="muted">Usa procesamiento 100% local en tu PC (sin API keys) o combina API keys de Gemini, OpenAI, OpenRouter, Anthropic u Ollama cuando prefieras.</p>
         </div>
         <button id="closeProvidersBtn" class="btn-icon">✕</button>
       </div>
 
       <div class="modal-body">
+        <!-- Local PC Processing Config Section -->
+        <div class="local-config-card">
+          <h3>Procesamiento Local del PC (Bibliotecas instaladas)</h3>
+          <div id="localCapabilitiesBadges" class="caps-badges"></div>
+
+          <div class="form-grid" style="margin-top:10px;">
+            <div class="form-row">
+              <label for="cfgDefaultMode">Modo por defecto al abrir</label>
+              <select id="cfgDefaultMode">
+                <option value="local">Procesamiento Local (PC — Sin API Keys)</option>
+                <option value="ai_pool">Pool de API Keys (IA externa / Ollama)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="cfgQueueConcurrency">Concurrencia cola de carpetas</label>
+              <select id="cfgQueueConcurrency">
+                <option value="1">1 documento a la vez (orden estricto)</option>
+                <option value="2">2 documentos en paralelo</option>
+                <option value="3">3 documentos en paralelo</option>
+                <option value="4">4 documentos en paralelo</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label class="checkbox-label">
+                <input id="cfgLocalOcr" type="checkbox" checked />
+                Activar OCR Local (RapidOCR ONNX + Windows OCR)
+              </label>
+            </div>
+            <div class="form-row">
+              <label class="checkbox-label">
+                <input id="cfgLocalAscii" type="checkbox" checked />
+                Generar bloque ASCII local para imágenes y gráficos
+              </label>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="saveProcessingCfgBtn" class="btn btn-primary btn-sm">Guardar configuración local</button>
+            <span id="processingCfgSaved" class="muted hidden" style="align-self:center;font-size:12px;color:#86efac;">✓ Guardado</span>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:16px 0 8px;">
+          <h3 style="margin:0;font-size:14px;">Pool de Proveedores / API Keys de IA (lee automáticamente desde <code>.env</code>)</h3>
+          <button type="button" id="syncEnvProvidersBtn" class="btn btn-secondary btn-sm">↻ Recargar desde .env</button>
+        </div>
+        <div id="envSyncBanner" class="muted" style="font-size:12px;margin-bottom:8px;"></div>
+        <div id="providerTestBanner" class="hidden" style="margin-bottom:10px;"></div>
         <div id="providersList" class="providers-list"></div>
 
         <form id="providerForm" class="provider-form">
-          <h3 id="providerFormTitle">Agregar nueva API Key / Proveedor</h3>
+          <h3 id="providerFormTitle">Agregar nueva API Key de Proveedor IA</h3>
           <input type="hidden" id="editProviderId" />
 
           <div class="form-grid">
             <div class="form-row">
               <label for="provPreset">Plantilla rápida</label>
               <select id="provPreset">
-                <option value="gemini">Google Gemini (gemini-2.5-flash)</option>
+                <option value="local">Procesamiento Local PC (RapidOCR + PyMuPDF)</option>
+                <option value="gemini" selected>Google Gemini (gemini-flash-latest)</option>
                 <option value="openai">OpenAI (gpt-4o-mini)</option>
                 <option value="openrouter">OpenRouter (google/gemini-2.5-flash)</option>
                 <option value="groq">Groq Vision (OpenAI compatible)</option>
@@ -214,6 +444,7 @@
             <div class="form-row">
               <label for="provKind">Protocolo</label>
               <select id="provKind">
+                <option value="local">Procesamiento Local (PC)</option>
                 <option value="gemini">Gemini API</option>
                 <option value="openai_compatible">OpenAI Compatible</option>
                 <option value="anthropic">Anthropic API</option>
@@ -223,12 +454,12 @@
 
             <div class="form-row">
               <label for="provModel">Modelo</label>
-              <input id="provModel" type="text" placeholder="gemini-2.5-flash" required />
+              <input id="provModel" type="text" placeholder="gemini-flash-latest" required />
             </div>
 
             <div class="form-row form-span-2">
-              <label for="provApiKey">API Key</label>
-              <input id="provApiKey" type="password" placeholder="Pega tu API key aquí (al editar, deja vacío para mantener la actual)" />
+              <label for="provApiKey">API Key del proveedor IA (Gemini, OpenAI, OpenRouter, Groq, Anthropic)</label>
+              <input id="provApiKey" type="password" placeholder="Pega tu API key real (AIza..., AQ..., sk-...) o defínela en .env" />
             </div>
 
             <div class="form-row form-span-2">
@@ -268,10 +499,9 @@
 
         <!-- External Client API Keys Section -->
         <div class="provider-form" style="margin-top: 20px;">
-          <h3>API Keys del Sistema (para conectar otras vistas / clientes externos)</h3>
+          <h3>Client API Keys de Todos a MD (solo para autenticar otras vistas/apps externas — prefijo <code>tmd_</code>)</h3>
           <p class="muted" style="margin: 0 0 10px 0;">
-            Expone este backend por REST + SSE (documentación OpenAPI en <a id="swaggerLink" href="http://127.0.0.1:8000/docs" target="_blank" style="color:#93c5fd;">/docs</a>).
-            Genera una API key aquí para autenticar futuras vistas externas enviando el header <code>X-API-Key</code>.
+            No pegues claves <code>tmd_</code> en Gemini/OpenAI. Estas claves solo protegen el acceso a este backend por REST + SSE (OpenAPI en <a id="swaggerLink" href="http://127.0.0.1:8000/docs" target="_blank" style="color:#93c5fd;">/docs</a>) enviando el header <code>X-API-Key</code>.
           </p>
           <div style="display:flex; gap:8px; margin-bottom:10px;">
             <input id="clientKeyLabel" type="text" placeholder="Ej: Vista React / App Escritorio / CLI" style="flex:1;" />

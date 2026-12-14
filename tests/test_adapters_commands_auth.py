@@ -97,6 +97,7 @@ async def test_command_bus_executes_hooks_and_returns_result() -> None:
 async def test_client_api_keys_and_protected_headless_api(tmp_path: Path) -> None:
     # Enable client API key requirement with an initial bootstrap key for external views
     settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
         require_client_api_key=True,
         system_api_keys="tmd_bootstrap_secret",

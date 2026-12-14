@@ -33,11 +33,35 @@ class ExecutionMode(str, Enum):
     SPECIALIST_3AI = "specialist_3ai"
 
 
+class ProcessingMode(str, Enum):
+    LOCAL = "local"
+    AI_POOL = "ai_pool"
+
+
 class ProviderKind(str, Enum):
     GEMINI = "gemini"
     OPENAI_COMPATIBLE = "openai_compatible"
     ANTHROPIC = "anthropic"
+    LOCAL = "local"
     MOCK = "mock"
+
+
+class BatchStatus(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    COMPLETED_WITH_ERRORS = "completed_with_errors"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class BatchItemStatus(str, Enum):
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    DONE = "done"
+    COPIED_MD = "copied_md"
+    SKIPPED = "skipped"
+    ERROR = "error"
 
 
 def mask_api_key(key: str) -> str:
@@ -148,6 +172,7 @@ class JobRecord(BaseModel):
     source_path: str
     output_markdown_path: str
     source_type: str = "pdf"
+    processing_mode: ProcessingMode = ProcessingMode.AI_POOL
     execution_mode: ExecutionMode = ExecutionMode.POOL
     dpi: int = 160
     total_pages: int = 0
@@ -165,6 +190,135 @@ class JobDetail(BaseModel):
     job: JobRecord
     pages: list[PageRecord]
     assembled_markdown: str = ""
+
+
+class ProcessingConfig(BaseModel):
+    processing_mode: ProcessingMode = ProcessingMode.LOCAL
+    local_ocr_enabled: bool = True
+    local_include_ascii: bool = True
+    folder_queue_concurrency: int = Field(default=1, ge=1, le=4)
+    default_dpi: int = Field(default=160, ge=96, le=300)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+
+
+class ProcessingConfigUpdate(BaseModel):
+    processing_mode: ProcessingMode | None = None
+    local_ocr_enabled: bool | None = None
+    local_include_ascii: bool | None = None
+    folder_queue_concurrency: int | None = Field(default=None, ge=1, le=4)
+    default_dpi: int | None = Field(default=None, ge=96, le=300)
+
+
+class FolderScanRequest(BaseModel):
+    source_folder_path: str = Field(..., min_length=1)
+    output_folder_path: str | None = None
+
+
+class FolderScanItem(BaseModel):
+    order_index: int
+    relative_path: str
+    output_relative_path: str
+    original_filename: str
+    output_filename: str
+    file_category: str
+    action: str  # "convert", "copy_md", "skip"
+    size_bytes: int = 0
+
+
+class FolderScanResponse(BaseModel):
+    folder_name: str
+    source_folder_path: str
+    output_folder_path: str
+    total_files: int
+    convertible_files: int
+    markdown_files: int
+    skipped_files: int
+    counts_by_category: dict[str, int]
+    items: list[FolderScanItem]
+
+
+class FolderBatchCreateRequest(BaseModel):
+    source_folder_path: str = Field(..., min_length=1)
+    output_folder_path: str | None = None
+    processing_mode: ProcessingMode = ProcessingMode.LOCAL
+    execution_mode: ExecutionMode = ExecutionMode.POOL
+    dpi: int = Field(default=160, ge=96, le=300)
+    local_ocr_enabled: bool = True
+    local_include_ascii: bool = True
+    queue_concurrency: int = Field(default=1, ge=1, le=4)
+
+
+class FolderBatchItemRecord(BaseModel):
+    id: str
+    batch_id: str
+    order_index: int
+    relative_path: str
+    source_path: str
+    output_relative_path: str
+    output_path: str
+    original_filename: str
+    output_filename: str
+    file_category: str
+    status: BatchItemStatus = BatchItemStatus.QUEUED
+    job_id: str | None = None
+    processor_label: str | None = None
+    markdown_preview: str = ""
+    char_count: int = 0
+    duration_ms: int | None = None
+    error_message: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    completed_at: str | None = None
+
+
+class FolderBatchRecord(BaseModel):
+    id: str
+    folder_name: str
+    source_folder_path: str
+    output_folder_path: str
+    is_local_disk_output: bool = True
+    processing_mode: ProcessingMode = ProcessingMode.LOCAL
+    execution_mode: ExecutionMode = ExecutionMode.POOL
+    dpi: int = 160
+    local_ocr_enabled: bool = True
+    local_include_ascii: bool = True
+    queue_concurrency: int = 1
+    total_files: int = 0
+    completed_files: int = 0
+    copied_md_files: int = 0
+    failed_files: int = 0
+    skipped_files: int = 0
+    status: BatchStatus = BatchStatus.QUEUED
+    error_message: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+
+
+class FolderBatchDetail(BaseModel):
+    batch: FolderBatchRecord
+    items: list[FolderBatchItemRecord]
+
+
+class RecentMarkdownItem(BaseModel):
+    id: str
+    source_kind: str  # "batch_item" | "job"
+    batch_id: str | None = None
+    job_id: str | None = None
+    folder_name: str | None = None
+    order_index: int | None = None
+    original_filename: str
+    output_filename: str
+    relative_path: str
+    output_relative_path: str
+    output_path: str
+    file_category: str
+    status: str
+    processor_label: str = ""
+    snippet: str = ""
+    char_count: int = 0
+    duration_ms: int | None = None
+    completed_at: str
 
 
 class ClientApiKeyCreate(BaseModel):

@@ -3,15 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from backend.ingestors.base import BaseIngestor
+from backend.ingestors.document_ingestor import DirectDocumentIngestor
 from backend.ingestors.image_ingestor import ImageIngestor
 from backend.ingestors.pdf_ingestor import PdfIngestor
 
 _INGESTORS: list[BaseIngestor] = [
     PdfIngestor(),
     ImageIngestor(),
-    # Future roadmap plugins:
-    # DocxIngestor(),       # .docx -> LibreOffice/render or hybrid text+images
-    # FolderBatchIngestor() # recursive folder of PDFs, DOCX, images & note photos
+    DirectDocumentIngestor(),
 ]
 
 _EXT_MAP: dict[str, BaseIngestor] = {

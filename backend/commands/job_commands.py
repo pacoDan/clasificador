@@ -6,7 +6,7 @@ from pathlib import Path
 
 from backend.adapters.source_adapters import get_ingestor_for_file
 from backend.commands.base import Command
-from backend.models import ExecutionMode, JobRecord
+from backend.models import ExecutionMode, JobRecord, ProcessingMode
 from backend.pipeline.assembler import OrderedMarkdownAssembler
 from backend.pipeline.engine import PipelineEngine
 from backend.storage import Storage
@@ -23,6 +23,7 @@ class StartDocumentJobCommand(Command[JobRecord]):
     source_path: Path
     execution_mode: ExecutionMode
     dpi: int
+    processing_mode: ProcessingMode = ProcessingMode.AI_POOL
     name: str = "start_document_job"
 
     async def execute(self) -> JobRecord:
@@ -36,6 +37,7 @@ class StartDocumentJobCommand(Command[JobRecord]):
             original_filename=self.original_filename,
             source_path=self.source_path,
             source_type=ingestor.source_type,
+            processing_mode=self.processing_mode,
             execution_mode=self.execution_mode,
             dpi=self.dpi,
             total_pages=total_pages,

@@ -1,0 +1,98 @@
+reu 2:
+    Qué se agregó y modificó
+
+    1. Motor de Procesamiento Local (PC — sin API keys) y compatibilidad con API Keys
+        • backend/local_engine.py: Motor offline en CPU usando PyMuPDF4LLM (PDFs estructurados), RapidOCR ONNX con respaldo automático en Windows OCR (imágenes y PDFs escaneados), Pillow (metadatos + vista previa ASCII opcional), python-docx (.docx, respetando orden
+        exacto de párrafos/tablas + OCR de imágenes incrustadas), python-pptx (.pptx), openpyxl (.xlsx/.xlsm), CSV/TSV, HTML (beautifulsoup4 + markdownify), RTF/TXT/JSON/XML/YAML, SVG y fichas multimedia de audio/video (mutagen).
+        • backend/adapters/ai_adapters.py y backend/ingestors/document_ingestor.py: Se registró LocalProcessorAdapter (ProviderKind.LOCAL) y DirectDocumentIngestor para que tanto carpetas como archivos individuales puedan procesarse en modo Local (PC) o cambiar en
+        cualquier momento a Pool de API Keys (IA).
+        • pyproject.toml: Dependencias locales instaladas y verificadas en .venv.
+    2. Carpetas, Cola de Mensajes Ordenada y Estructura Espejada (eco_carpeta → eco_carpeta_md)
+        • backend/pipeline/folder_queue.py:
+            • Escanea recursivamente carpetas en orden natural determinista (order_index = 1..M).
+            • Crea automáticamente la carpeta hermana <nombre>_md en la misma ruta donde se abrió la carpeta origen (ej. eco_carpeta → eco_carpeta_md), replicando exactamente las subcarpetas (incluso vacías).
+            • Conserva el nombre original del archivo al convertirlo (informe.pdf → informe.md, nota.png → nota.md).
+            • No modifica archivos .md existentes: los copia intactos en su misma ubicación y orden (copied_md), evitando sobrescrituras si otro archivo comparte el mismo nombre base (readme.md intacto + readme__txt.md).
+            • Usa una cola asíncrona persistida en SQLite (folder_batches y folder_batch_items en backend/storage.py) con concurrencia configurable (por defecto 1 para orden estricto), escritura atómica en disco y eventos SSE en tiempo real.
+        • backend/main.py y backend/pipeline/engine.py:
+            • Configuración persistida: GET/PUT /api/settings/processing.
+            • Selector nativo de carpetas del PC: POST /api/system/pick-folder.
+            • Endpoints de carpetas y cola: POST /api/folders/scan, POST /api/folders/process, POST /api/folders/upload (fallback vía navegador), GET /api/folders, GET /api/folders/{id}, GET /api/folders/{id}/events (SSE), POST /api/folders/{id}/open-output (abre _md
+            en el Explorador), GET /api/folders/{id}/download-zip y reintento por archivo.
+            • Feed de recientes: GET /api/recent-markdown y GET /api/events/recent (SSE).
+
+    3. Frontend actualizado (Configuración Local/API, Cola de Carpetas y Recientes .md)
+        • frontend/index.html, frontend/app.js y frontend/styles.css:
+            • Selector visible de Motor de procesamiento (Procesamiento Local PC vs Pool de API Keys IA) + modal de configuración con bibliotecas locales detectadas, OCR/ASCII y gestión de API Keys.
+            • Panel de Carpeta (Cola) con botón Elegir… (explorador nativo de Windows), vista previa automática de <carpeta>_md, escaneo previo, progreso en vivo de la cola, botón Abrir carpeta _md y descarga _md.zip.
+            • Vista Contenidos recientes pasados a .md (Vistazo Rápido) actualizada en vivo por SSE con tarjetas de extracto, filtro instantáneo y visor completo (Markdown renderizado + PlantUML/ASCII + código crudo .md).
+
+
+
+    Verificación
+
+    • Pruebas agregadas en tests/test_local_folder_queue.py cubriendo procesamiento local sin API keys (PDF, imagen con OCR real, DOCX), escaneo y cola de eco_carpeta → eco_carpeta_md con subcarpetas, preservación exacta de .md, colisiones de nombre, multimedia (.svg,
+    .wav), feed de recientes, descarga ZIP y modo ai_pool.
+    • Suite completa ejecutada: 13 passed in 15.60s (0 errores, 0 warnings) + validación de sintaxis JS (node --check) y 125/125 IDs del DOM verificados.
+
+    Puedes iniciar la app normalmente con iniciar.bat.
+
+
+reu 3:
+    Causas raíz encontradas
+
+    1. .env no existía y nunca se sincronizaba si ya había datos en SQLite:
+        • Tu clave real de Gemini (AQ....) estaba escrita en .env.example y no existía un archivo .env.
+        • Además, _seed_initial_providers() en backend/storage.py hacía if existing: return, por lo que después del primer arranque
+        ignoraba por completo cualquier API key agregada o cambiada en .env.
+    2. Modelo de Gemini deprecado (404 NOT_FOUND):
+        • Google devolvía HTTP 404 para gemini-2.5-flash en cuentas nuevas (pidiendo migrar a modelos actuales como gemini-flash-latest /
+        gemini-3.5-flash-lite).
+    3. Clave interna tmd_... cargada como proveedor de Gemini:
+        • En data/todos_a_md.db había quedado guardada una Client API Key (tmd_2R..., destinada a vistas externas) dentro del proveedor
+        Gemini Vision, causando HTTP 400 API_KEY_INVALID.
+    4. Bugs en los adapters de proveedores IA (backend/adapters/ai_adapters.py):
+        • GeminiAdapter enviaba la clave por query param (?key=) en vez del header recomendado x-goog-api-key, no normalizaba prefijos
+        models/, no filtraba partes de razonamiento (thought: true) y usaba campos snake_case incompatibles con endpoints Vertex Express
+        (aiplatform.googleapis.com).
+        • OpenAICompatibleAdapter y AnthropicAdapter no normalizaban URLs base sin /v1 o con /v1 duplicado, ni limpiaban prefijos Bearer
+        o validaban claves faltantes en endpoints en la nube.
+        • Los errores de páginas fallidas no se propagaban a job.error_message, ocultando el error real en el procesamiento de carpetas
+        por lote.
+
+    ──────
+    Cambios realizados
+
+    • Lectura robusta de .env en backend/config.py:
+        • Resuelve .env desde la raíz del proyecto (PROJECT_ROOT / ".env").
+        • Soporta variables en singular y plural (GEMINI_API_KEY, GEMINI_API_KEYS, GOOGLE_API_KEY, OPENAI_API_KEY(S),
+        OPENROUTER_API_KEY(S), GROQ_API_KEY(S), ANTHROPIC_API_KEY(S)), limpia comillas/espacios/Bearer  e ignora placeholders.
+        • Cambia el modelo Gemini por defecto a gemini-flash-latest.
+    • Sincronización real de .env → SQLite → Pool en backend/storage.py y backend/commands/provider_commands.py:
+        • Reemplazado el seeding de una sola vez por sync_env_providers(), que sincroniza/actualiza claves y modelos de .env en cada
+        arranque (sin duplicar entradas y desactivando automáticamente el proveedor demo Mock cuando hay claves reales).
+        • Validación explícita que rechaza claves tmd_... al configurar proveedores de IA.
+    • Adapters y cliente endurecidos en backend/adapters/ai_adapters.py y backend/ai/providers.py:
+        • GeminiAdapter: autenticación por header x-goog-api-key, payload camelCase (systemInstruction, inlineData, mimeType), soporte
+        para AI Studio y Vertex Express, normalización de models/ y filtrado de partes thought: true.
+        • OpenAICompatibleAdapter y AnthropicAdapter: limpieza de claves, normalización de base_url, omisión de temperature en modelos de
+        razonamiento (o1/o3/o4/gpt-5) y validación de clave en hosts cloud (manteniendo Ollama local sin clave).
+        • Manejo de httpx.RemoteProtocolError como error transitorio reintentable y método test_provider().
+    • Nuevos endpoints y propagación de errores en backend/main.py, backend/pipeline/engine.py y backend/pipeline/folder_queue.py:
+        • GET /api/providers/env-status, POST /api/providers/sync-env y POST /api/providers/{provider_id}/test.
+    • UI actualizada en frontend/index.html y frontend/app.js:
+        • Botón ↻ Recargar desde .env, indicador de estado de .env, botón Probar en cada proveedor, preset de Gemini actualizado a gemini-
+        flash-latest y distinción clara frente a las Client API Keys tmd_.
+    • Entorno local configurado:
+        • Se creó .env (ignorado por git) con tu GEMINI_API_KEYS, GEMINI_MODEL=gemini-flash-latest y REQUIRE_CLIENT_API_KEY=false.
+        • Se limpió .env.example para que no exponga claves reales.
+        • Se eliminó la entrada inválida tmd_... de data/todos_a_md.db.
+
+    ──────
+    Verificación
+
+    • Suite de tests (tests/test_api_key_adapters_and_env.py + tests existentes): 22 passed con .venv\Scripts\pytest.exe -v.
+    • Prueba real end-to-end con tu .env:
+        • Detectó Gemini Key #1 (.env) con gemini-flash-latest.
+        • POST /api/providers/{id}/test respondió ok: True ("OK").
+        • Un job real en modo ai_pool procesó una imagen y generó el Markdown correctamente (status: completed, 0 errores).

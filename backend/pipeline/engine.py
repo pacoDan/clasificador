@@ -29,6 +29,8 @@ from backend.models import (
     JobRecord,
     JobStatus,
     PageStatus,
+    ProcessingMode,
+    ProviderKind,
 )
 from backend.pipeline.assembler import OrderedMarkdownAssembler, clean_page_markdown
 from backend.pipeline.events import EventBus
@@ -147,17 +149,37 @@ class PipelineEngine:
             refreshed = await self.storage.refresh_job_counters(job_id)
             await self._rebuild_document(job_id)
 
+            job_error_summary: str | None = None
             if refreshed and refreshed.failed_pages > 0:
                 final_status = (
                     JobStatus.COMPLETED_WITH_ERRORS
                     if refreshed.completed_pages > 0
                     else JobStatus.FAILED
                 )
+                pages_after = await self.storage.list_pages(job_id)
+                first_err = next(
+                    (p.error_message for p in pages_after if p.error_message),
+                    None,
+                )
+                if first_err:
+                    job_error_summary = first_err
             else:
                 final_status = JobStatus.COMPLETED
 
-            await self.storage.update_job_status(job_id, final_status, finished=True)
+            await self.storage.update_job_status(
+                job_id,
+                final_status,
+                error_message=job_error_summary,
+                finished=True,
+            )
             await self._emit_job_update(job_id, "job_completed")
+            finished_job = await self.storage.get_job(job_id)
+            if finished_job and finished_job.completed_pages > 0:
+                await self.events.publish(
+                    "recent",
+                    "recent_markdown_added",
+                    {"job": finished_job.model_dump()},
+                )
 
         except asyncio.CancelledError:
             await self.storage.update_job_status(
@@ -193,7 +215,7 @@ class PipelineEngine:
                     job.id,
                     asset.page_number,
                     status=PageStatus.QUEUED,
-                    image_path=str(asset.image_path),
+                    image_path=str(asset.image_path) if asset.image_path else None,
                     clear_error=True,
                 )
                 refreshed_job = await self.storage.refresh_job_counters(job.id)
@@ -298,7 +320,15 @@ class PipelineEngine:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                if job.execution_mode == ExecutionMode.SPECIALIST_3AI:
+                if asset.precomputed_markdown is not None:
+                    markdown = asset.precomputed_markdown
+                    used_provider_label = asset.precomputed_provider or "Motor Local (PC)"
+                    used_model_label = "local-direct"
+                elif job.processing_mode == ProcessingMode.LOCAL:
+                    markdown, used_provider_label, used_model_label = (
+                        await self._run_local_pass(job=job, asset=asset)
+                    )
+                elif job.execution_mode == ExecutionMode.SPECIALIST_3AI:
                     markdown, used_provider_label, used_model_label = (
                         await self._run_specialist_3ai(
                             job=job,
@@ -427,6 +457,40 @@ class PipelineEngine:
         except Exception:
             await self.pool.release(provider.id, had_error=True, cooldown_seconds=3.0)
             raise
+
+    async def _run_local_pass(
+        self,
+        *,
+        job: JobRecord,
+        asset: PageAsset,
+    ) -> tuple[str, str, str]:
+        """Process one page 100% locally on PC without requiring any external API keys."""
+        proc_cfg = await self.storage.get_processing_config()
+        flags: list[str] = ["local-cpu"]
+        if not proc_cfg.local_ocr_enabled:
+            flags.append("no-ocr")
+        if not proc_cfg.local_include_ascii:
+            flags.append("no-ascii")
+        local_provider = AIProviderConfig(
+            id="local-pc-engine",
+            name="Procesamiento Local (PC)",
+            kind=ProviderKind.LOCAL,
+            model=",".join(flags),
+            max_concurrency=2,
+            rpm_limit=0,
+            enabled=True,
+            priority=1,
+        )
+        text = await self.client.generate(
+            local_provider,
+            system_prompt="",
+            user_prompt="",
+            image_path=asset.image_path,
+            mime_type=asset.mime_type,
+            page_asset=asset,
+            role_label="single",
+        )
+        return text, "Procesamiento Local (PC)", "PyMuPDF4LLM + RapidOCR"
 
     async def _run_single_pass(
         self,

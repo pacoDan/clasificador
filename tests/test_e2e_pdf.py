@@ -35,7 +35,12 @@ def _build_sample_pdf(path: Path, num_pages: int = 7) -> Path:
 
 @pytest.mark.asyncio
 async def test_end_to_end_pdf_pool_and_3ai_modes(tmp_path: Path) -> None:
-    settings = Settings(data_dir=tmp_path / "data", pdf_render_dpi=110, pdf_render_workers=3)
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        pdf_render_dpi=110,
+        pdf_render_workers=3,
+    )
     app = create_app(settings)
 
     pdf_path = _build_sample_pdf(tmp_path / "libro_arquitectura.pdf", num_pages=7)

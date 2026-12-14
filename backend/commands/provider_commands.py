@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from backend.ai.pool import AIProviderPool
 from backend.commands.base import Command
+from backend.config import Settings
 from backend.models import (
     AIProviderConfig,
     AIProviderCreate,
@@ -53,6 +55,26 @@ class DeleteProviderCommand(Command[bool]):
         if deleted:
             await self.pool.sync_providers(await self.storage.list_providers())
         return deleted
+
+
+@dataclass(slots=True)
+class SyncEnvProvidersCommand(Command[dict[str, int]]):
+    """Reload `.env` API keys from disk, upsert into SQLite, and hot-sync the AI pool."""
+
+    storage: Storage
+    pool: AIProviderPool
+    env_file: Path | None = None
+    reenable_existing: bool = True
+    name: str = "sync_env_providers"
+
+    async def execute(self) -> dict[str, int]:
+        fresh_settings = Settings.reload_from_env(env_file=self.env_file)
+        stats = await self.storage.sync_env_providers(
+            fresh_settings,
+            reenable_existing=self.reenable_existing,
+        )
+        await self.pool.sync_providers(await self.storage.list_providers())
+        return stats
 
 
 @dataclass(slots=True)

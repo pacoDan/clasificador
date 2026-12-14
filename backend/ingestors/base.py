@@ -11,13 +11,16 @@ class PageAsset:
     """Normalized page representation emitted by any document ingestor."""
 
     page_number: int
-    image_path: Path
+    image_path: Path | None
     mime_type: str
     width: int
     height: int
     text_hint: str = ""
     has_vector_graphics: bool = False
     has_embedded_images: bool = False
+    source_path: Path | None = None
+    precomputed_markdown: str | None = None
+    precomputed_provider: str | None = None
 
 
 class BaseIngestor(ABC):

@@ -10,6 +10,7 @@ from backend.commands.provider_commands import (
     CreateProviderCommand,
     DeleteProviderCommand,
     RevokeClientApiKeyCommand,
+    SyncEnvProvidersCommand,
     UpdateProviderCommand,
 )
 
@@ -23,6 +24,7 @@ __all__ = [
     "CreateProviderCommand",
     "UpdateProviderCommand",
     "DeleteProviderCommand",
+    "SyncEnvProvidersCommand",
     "CreateClientApiKeyCommand",
     "RevokeClientApiKeyCommand",
 ]

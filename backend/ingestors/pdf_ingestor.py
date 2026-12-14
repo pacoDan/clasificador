@@ -62,6 +62,7 @@ def _render_single_pdf_page(
             text_hint=text_hint,
             has_vector_graphics=has_drawings,
             has_embedded_images=has_images,
+            source_path=source_path,
         )
 
 

@@ -29,14 +29,15 @@ def _normalize_image(source_path: Path, output_dir: Path) -> PageAsset:
         text_hint="",
         has_vector_graphics=False,
         has_embedded_images=True,
+        source_path=source_path,
     )
 
 
 class ImageIngestor(BaseIngestor):
-    """Ingestor for standalone images and photos of notes (PNG/JPG/WEBP/TIFF/BMP)."""
+    """Ingestor for standalone images and photos of notes (PNG/JPG/WEBP/TIFF/BMP/GIF)."""
 
     source_type = "image"
-    supported_extensions = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif")
+    supported_extensions = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif")
 
     def count_pages(self, source_path: Path) -> int:
         return 1

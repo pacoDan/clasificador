@@ -57,11 +57,39 @@ def _parse_retry_after(response: httpx.Response, default: float = 15.0) -> float
         return default
 
 
+def _clean_api_key(provider_name: str, raw_key: str) -> str:
+    cleaned = (raw_key or "").strip().strip('"').strip("'").strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    if cleaned.startswith("tmd_"):
+        raise ProviderPermanentError(
+            f"[{provider_name}] API key inválida: '{cleaned[:8]}...' es una Client API Key "
+            "interna de Todos a MD (para vistas externas), no una API key del proveedor de IA."
+        )
+    return cleaned
+
+
+def _extract_error_snippet(response: httpx.Response) -> str:
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])[:400].strip()
+            if isinstance(err, str) and err.strip():
+                return err[:400].strip()
+            if isinstance(data.get("message"), str) and data["message"].strip():
+                return data["message"][:400].strip()
+    except Exception:
+        pass
+    return response.text[:400].strip()
+
+
 def _raise_for_status(provider_name: str, response: httpx.Response) -> None:
     code = response.status_code
     if 200 <= code < 300:
         return
-    snippet = response.text[:400].strip()
+    snippet = _extract_error_snippet(response)
     if code == 429:
         raise ProviderRateLimitError(
             f"[{provider_name}] Rate limit (429): {snippet}",
@@ -91,6 +119,30 @@ class AIProviderAdapter(ABC):
 class GeminiAdapter(AIProviderAdapter):
     kind = ProviderKind.GEMINI
 
+    @staticmethod
+    def _normalize_model(raw_model: str) -> str:
+        model = (raw_model or "").strip()
+        for prefix in ("publishers/google/models/", "models/"):
+            if model.startswith(prefix):
+                model = model[len(prefix) :]
+        return model or "gemini-flash-latest"
+
+    @classmethod
+    def _build_url(cls, base_url: str, raw_model: str) -> str:
+        model = cls._normalize_model(raw_model)
+        base = (base_url or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        if base.endswith(":generateContent"):
+            return base
+        if "aiplatform.googleapis.com" in base:
+            if base.endswith("/models"):
+                return f"{base}/{model}:generateContent"
+            if "/publishers/google" in base:
+                return f"{base}/models/{model}:generateContent"
+            return f"{base}/publishers/google/models/{model}:generateContent"
+        if base.endswith("/models"):
+            return f"{base}/{model}:generateContent"
+        return f"{base}/models/{model}:generateContent"
+
     async def invoke(
         self,
         http: httpx.AsyncClient,
@@ -98,34 +150,63 @@ class GeminiAdapter(AIProviderAdapter):
         req: AIInvocationRequest,
         image_b64: str | None,
     ) -> str:
-        if not provider.api_key:
+        api_key = _clean_api_key(provider.name, provider.api_key)
+        if not api_key:
             raise ProviderPermanentError(f"[{provider.name}] Falta API key de Gemini.")
 
-        base = (provider.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        url = f"{base}/models/{provider.model}:generateContent"
+        url = self._build_url(provider.base_url, provider.model)
 
         parts: list[dict[str, Any]] = [{"text": req.user_prompt}]
         if image_b64:
-            parts.append({"inline_data": {"mime_type": req.mime_type, "data": image_b64}})
+            parts.append({"inlineData": {"mimeType": req.mime_type, "data": image_b64}})
 
         payload: dict[str, Any] = {
-            "system_instruction": {"parts": [{"text": req.system_prompt}]},
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.1},
         }
+        if req.system_prompt.strip():
+            payload["systemInstruction"] = {"parts": [{"text": req.system_prompt}]}
 
-        response = await http.post(url, params={"key": provider.api_key}, json=payload)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
+        response = await http.post(url, headers=headers, json=payload)
         _raise_for_status(provider.name, response)
         data = response.json()
 
         candidates = data.get("candidates") or []
         if not candidates:
-            raise ProviderTransientError(f"[{provider.name}] Respuesta vacía sin candidates.")
+            feedback = data.get("promptFeedback") or {}
+            block_reason = feedback.get("blockReason")
+            detail = f" (blockReason={block_reason})" if block_reason else ""
+            raise ProviderTransientError(
+                f"[{provider.name}] Respuesta vacía sin candidates{detail}."
+            )
         out_parts = candidates[0].get("content", {}).get("parts") or []
-        text = "".join(p.get("text", "") for p in out_parts).strip()
+        non_thought = [p.get("text", "") for p in out_parts if isinstance(p, dict) and not p.get("thought")]
+        text = "".join(non_thought).strip()
         if not text:
-            raise ProviderTransientError(f"[{provider.name}] Respuesta de texto vacía.")
+            text = "".join(p.get("text", "") for p in out_parts if isinstance(p, dict)).strip()
+        if not text:
+            finish = candidates[0].get("finishReason")
+            detail = f" (finishReason={finish})" if finish else ""
+            raise ProviderTransientError(
+                f"[{provider.name}] Respuesta de texto vacía{detail}."
+            )
         return text
+
+
+_CLOUD_OPENAI_HOSTS = (
+    "api.openai.com",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.mistral.ai",
+    "api.deepseek.com",
+    "api.together.xyz",
+    "api.x.ai",
+    "generativelanguage.googleapis.com",
+)
 
 
 class OpenAICompatibleAdapter(AIProviderAdapter):
@@ -133,6 +214,32 @@ class OpenAICompatibleAdapter(AIProviderAdapter):
 
     kind = ProviderKind.OPENAI_COMPATIBLE
 
+    @staticmethod
+    def _build_url(base_url: str) -> tuple[str, str]:
+        base = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base, base
+        if base in {
+            "https://api.openai.com",
+            "https://openrouter.ai/api",
+            "https://api.groq.com/openai",
+            "https://api.mistral.ai",
+            "https://api.deepseek.com",
+            "https://api.x.ai",
+        }:
+            base = f"{base}/v1"
+        return base, f"{base}/chat/completions"
+
+    @staticmethod
+    def _supports_custom_temperature(model: str) -> bool:
+        m = (model or "").strip().lower().split("/")[-1]
+        return not (
+            m.startswith("o1")
+            or m.startswith("o3")
+            or m.startswith("o4")
+            or m.startswith("gpt-5")
+        )
+
     async def invoke(
         self,
         http: httpx.AsyncClient,
@@ -140,13 +247,17 @@ class OpenAICompatibleAdapter(AIProviderAdapter):
         req: AIInvocationRequest,
         image_b64: str | None,
     ) -> str:
-        base = (provider.base_url or "https://api.openai.com/v1").rstrip("/")
-        url = f"{base}/chat/completions"
+        base, url = self._build_url(provider.base_url)
+        api_key = _clean_api_key(provider.name, provider.api_key)
+        if not api_key and any(host in base.lower() for host in _CLOUD_OPENAI_HOSTS):
+            raise ProviderPermanentError(
+                f"[{provider.name}] Falta API key para el endpoint '{base}'."
+            )
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if provider.api_key:
-            headers["Authorization"] = f"Bearer {provider.api_key}"
-        if "openrouter.ai" in base:
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if "openrouter.ai" in base.lower():
             headers["HTTP-Referer"] = "http://localhost:5173"
             headers["X-Title"] = "Todos a MD"
 
@@ -161,14 +272,17 @@ class OpenAICompatibleAdapter(AIProviderAdapter):
         else:
             user_content = req.user_prompt
 
+        messages: list[dict[str, Any]] = []
+        if req.system_prompt.strip():
+            messages.append({"role": "system", "content": req.system_prompt})
+        messages.append({"role": "user", "content": user_content})
+
         payload: dict[str, Any] = {
-            "model": provider.model,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": req.system_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            "model": provider.model.strip(),
+            "messages": messages,
         }
+        if self._supports_custom_temperature(provider.model):
+            payload["temperature"] = 0.1
 
         response = await http.post(url, headers=headers, json=payload)
         _raise_for_status(provider.name, response)
@@ -176,12 +290,19 @@ class OpenAICompatibleAdapter(AIProviderAdapter):
         choices = data.get("choices") or []
         if not choices:
             raise ProviderTransientError(f"[{provider.name}] Respuesta vacía sin choices.")
-        message = choices[0].get("message", {})
-        content = message.get("content", "")
+        message = choices[0].get("message", {}) or {}
+        content = message.get("content")
         if isinstance(content, list):
             text = "".join(
-                item.get("text", "") for item in content if isinstance(item, dict)
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict) and item.get("type", "text") in {"text", "output_text"}
             ).strip()
+        elif content is None:
+            refusal = message.get("refusal")
+            if refusal:
+                raise ProviderPermanentError(f"[{provider.name}] Solicitud rechazada: {refusal}")
+            text = ""
         else:
             text = str(content).strip()
         if not text:
@@ -192,6 +313,15 @@ class OpenAICompatibleAdapter(AIProviderAdapter):
 class AnthropicAdapter(AIProviderAdapter):
     kind = ProviderKind.ANTHROPIC
 
+    @staticmethod
+    def _build_url(base_url: str) -> str:
+        base = (base_url or "https://api.anthropic.com").strip().rstrip("/")
+        if base.endswith("/v1/messages"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/messages"
+        return f"{base}/v1/messages"
+
     async def invoke(
         self,
         http: httpx.AsyncClient,
@@ -199,11 +329,11 @@ class AnthropicAdapter(AIProviderAdapter):
         req: AIInvocationRequest,
         image_b64: str | None,
     ) -> str:
-        if not provider.api_key:
+        api_key = _clean_api_key(provider.name, provider.api_key)
+        if not api_key:
             raise ProviderPermanentError(f"[{provider.name}] Falta API key de Anthropic.")
 
-        base = (provider.base_url or "https://api.anthropic.com").rstrip("/")
-        url = f"{base}/v1/messages"
+        url = self._build_url(provider.base_url)
 
         content_blocks: list[dict[str, Any]] = []
         if image_b64:
@@ -220,17 +350,18 @@ class AnthropicAdapter(AIProviderAdapter):
         content_blocks.append({"type": "text", "text": req.user_prompt})
 
         headers = {
-            "x-api-key": provider.api_key,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        payload = {
-            "model": provider.model,
+        payload: dict[str, Any] = {
+            "model": provider.model.strip(),
             "max_tokens": 4096,
             "temperature": 0.1,
-            "system": req.system_prompt,
             "messages": [{"role": "user", "content": content_blocks}],
         }
+        if req.system_prompt.strip():
+            payload["system"] = req.system_prompt
 
         response = await http.post(url, headers=headers, json=payload)
         _raise_for_status(provider.name, response)
@@ -357,6 +488,72 @@ class MockVisionAdapter(AIProviderAdapter):
         return "\n\n".join(sections)
 
 
+class LocalProcessorAdapter(AIProviderAdapter):
+    """100% local PC processor using PyMuPDF4LLM + RapidOCR/Windows OCR + Pillow ASCII."""
+
+    kind = ProviderKind.LOCAL
+
+    async def invoke(
+        self,
+        http: httpx.AsyncClient,
+        provider: AIProviderConfig,
+        req: AIInvocationRequest,
+        image_b64: str | None,
+    ) -> str:
+        from backend.local_engine import (
+            PDF_EXTENSIONS,
+            extract_image_local_markdown,
+            extract_pdf_page_local_markdown,
+        )
+
+        page_asset = req.page_asset
+        if req.role_label == "unifier":
+            return req.user_prompt.replace(
+                "Fusiona ambos en un único Markdown limpio respetando el orden exacto de lectura.",
+                "",
+            ).strip()
+
+        if page_asset and page_asset.precomputed_markdown is not None:
+            return page_asset.precomputed_markdown
+
+        if req.role_label == "diagrams":
+            return "SIN_GRAFICOS"
+
+        model_flags = (provider.model or "").lower()
+        enable_ocr = "no-ocr" not in model_flags
+        include_ascii = "no-ascii" not in model_flags
+
+        source_path = page_asset.source_path if page_asset else None
+        img_path = req.image_path or (page_asset.image_path if page_asset else None)
+
+        if source_path and source_path.suffix.lower() in PDF_EXTENSIONS and source_path.exists():
+            md_text, _label = await asyncio.to_thread(
+                extract_pdf_page_local_markdown,
+                source_path,
+                page_asset.page_number if page_asset else 1,
+                img_path,
+                enable_ocr=enable_ocr,
+                include_ascii=include_ascii,
+            )
+            return md_text
+
+        if img_path and img_path.exists():
+            title = source_path.stem if source_path else img_path.stem
+            md_text, _label = await asyncio.to_thread(
+                extract_image_local_markdown,
+                img_path,
+                title=title,
+                enable_ocr=enable_ocr,
+                include_ascii=include_ascii,
+            )
+            return md_text
+
+        if page_asset and page_asset.text_hint:
+            return page_asset.text_hint
+
+        return "*Sin contenido detectable por el motor local.*"
+
+
 class AIAdapterRegistry:
     """Extensible registry mapping ProviderKind -> AIProviderAdapter."""
 
@@ -365,6 +562,7 @@ class AIAdapterRegistry:
         self.register(GeminiAdapter())
         self.register(OpenAICompatibleAdapter())
         self.register(AnthropicAdapter())
+        self.register(LocalProcessorAdapter())
         self.register(MockVisionAdapter())
 
     def register(self, adapter: AIProviderAdapter) -> None:
