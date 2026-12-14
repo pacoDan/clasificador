@@ -73,6 +73,9 @@ class PipelineEngine:
         task.add_done_callback(_cleanup)
         return task
 
+    def active_job_ids(self) -> set[str]:
+        return {jid for jid, task in self._active_tasks.items() if not task.done()}
+
     async def wait_for_job(self, job_id: str) -> None:
         task = self._active_tasks.get(job_id)
         if task is not None:
@@ -423,10 +426,12 @@ class PipelineEngine:
         role_label: str,
         exclude_ids: set[str],
         prefer_distinct_from: set[str] | None = None,
+        preferred_tier: str | None = None,
     ) -> tuple[str, AIProviderConfig]:
         provider = await self.pool.acquire(
             exclude_ids=exclude_ids,
             prefer_distinct_from=prefer_distinct_from,
+            preferred_tier=preferred_tier,
         )
         try:
             text = await self.client.generate(
@@ -490,7 +495,14 @@ class PipelineEngine:
             page_asset=asset,
             role_label="single",
         )
-        return text, "Procesamiento Local (PC)", "PyMuPDF4LLM + RapidOCR"
+        tier_names = {
+            "best_cnn": "Mejor CNN (Alto)",
+            "medium": "Modelo Medio",
+            "small": "Modelo Pequeño",
+        }
+        tier_lbl = tier_names.get(job.model_tier, "Local")
+        engine_desc = "RapidOCR PP-OCRv4 CNN" if job.model_tier == "best_cnn" else "PyMuPDF4LLM + RapidOCR CNN"
+        return text, f"Procesamiento Local ({tier_lbl})", engine_desc
 
     async def _run_single_pass(
         self,
@@ -507,6 +519,7 @@ class PipelineEngine:
             page_asset=asset,
             role_label="single",
             exclude_ids=exclude_ids,
+            preferred_tier=job.model_tier,
         )
         return text, provider.name, provider.model
 
@@ -530,6 +543,7 @@ class PipelineEngine:
                 role_label="ocr",
                 exclude_ids=exclude_ids,
                 prefer_distinct_from=used_ids,
+                preferred_tier=job.model_tier,
             )
             used_ids.add(res[1].id)
             return res
@@ -544,6 +558,7 @@ class PipelineEngine:
                 role_label="diagrams",
                 exclude_ids=exclude_ids,
                 prefer_distinct_from=used_ids,
+                preferred_tier=job.model_tier,
             )
             used_ids.add(res[1].id)
             return res

@@ -19,9 +19,11 @@
       <span id="modeBadge" class="badge badge-local">Motor Local (PC)</span>
       <span id="poolBadge" class="badge badge-neutral">Cargando pool...</span>
       <button id="showRecentBtn" class="btn btn-secondary">Recientes .md (<span id="recentCountBadge">0</span>)</button>
+      <button id="clearScreenBtn" class="btn btn-secondary" title="Limpiar pantalla e historial de conversiones viejas (no borra tus carpetas _md en disco)">Limpiar pantalla</button>
       <button id="openProvidersBtn" class="btn btn-secondary">Configuración &amp; API Keys</button>
     </div>
   </header>
+  <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
   <main class="layout">
     <!-- Left Sidebar -->
@@ -73,7 +75,9 @@
           </div>
 
           <div id="folderOutputHint" class="output-path-hint hidden">
-            <span class="hint-label">Carpeta resultante automática:</span>
+            <span class="hint-label">Carpeta obtenida desde (origen):</span>
+            <code id="folderSourcePreview"></code>
+            <span class="hint-label" style="margin-top:6px;">Carpeta resultante automática (_md):</span>
             <code id="folderOutputPreview"></code>
           </div>
 
@@ -115,12 +119,29 @@
 
         <!-- SINGLE FILE INPUT PANEL -->
         <div id="fileInputPanel" class="hidden">
+          <div class="form-row">
+            <label for="filePathInput">Archivo local en tu PC (guarda .md al lado)</label>
+            <div class="input-with-btn">
+              <input id="filePathInput" type="text" placeholder="Ej: C:\Users\...\informe.docx" />
+              <button id="pickFileBtn" type="button" class="btn btn-secondary btn-sm" title="Abrir explorador de archivos del PC">Elegir…</button>
+            </div>
+          </div>
+
+          <div id="fileOriginHint" class="output-path-hint hidden">
+            <span class="hint-label">Ruta de origen del archivo:</span>
+            <code id="fileSourcePreview"></code>
+            <span class="hint-label" style="margin-top:6px;">Ruta donde se guardará el .md:</span>
+            <code id="fileOutputPreview"></code>
+          </div>
+
+          <div class="divider-or"><span>o arrastrar / subir archivo</span></div>
+
           <div id="dropzone" class="dropzone" tabindex="0">
-            <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif,.gif,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.html,.htm,.txt,.rtf,.json,.xml,.yaml,.yml,.md,.svg,.mp3,.wav,.m4a,.mp4,.mkv,.mov,.webm" hidden />
+            <input id="fileInput" type="file" accept=".pdf,.xps,.oxps,.epub,.fb2,.cbz,.png,.jpg,.jpeg,.jfif,.webp,.bmp,.tiff,.tif,.ico,.heic,.heif,.avif,.doc,.docx,.dot,.dotx,.docm,.odt,.rtf,.ppt,.pptx,.pps,.ppsx,.pot,.potx,.pptm,.odp,.xls,.xlsx,.xlsm,.xlsb,.xlt,.xltx,.ods,.csv,.tsv,.html,.htm,.xhtml,.txt,.log,.rst,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.sql,.py,.js,.ts,.md,.markdown,.svg,.svgz,.mp3,.wav,.m4a,.flac,.ogg,.aac,.wma,.opus" hidden />
             <div class="dropzone-icon">ARCHIVO</div>
             <div id="dropzoneLabel" class="dropzone-text">
-              Arrastra un <strong>PDF, Doc, Imagen, Media o .md</strong><br />
-              <span>o haz clic para seleccionar</span>
+              Arrastra un <strong>PDF, Word, PPT, Excel, Imagen o .md</strong><br />
+              <span>o haz clic para seleccionar (GIF/video/borrosas se omiten)</span>
             </div>
           </div>
 
@@ -138,7 +159,10 @@
             <button id="histTabBatches" class="mini-tab active" data-hist="batches">Carpetas</button>
             <button id="histTabJobs" class="mini-tab" data-hist="jobs">Archivos</button>
           </div>
-          <button id="refreshAllBtn" class="btn-icon" title="Actualizar listas">↻</button>
+          <div style="display:flex;gap:4px;">
+            <button id="refreshAllBtn" class="btn-icon" title="Actualizar listas">↻</button>
+            <button id="clearHistoryBtn" class="btn-icon" title="Limpiar historial de viejas conversiones">🗑</button>
+          </div>
         </div>
 
         <div id="batchesList" class="jobs-list">
@@ -167,6 +191,7 @@
               <input id="recentSearchInput" type="text" placeholder="Filtrar por nombre, carpeta o contenido..." />
               <span id="recentLiveDot" class="live-dot">En vivo</span>
               <button id="refreshRecentBtn" class="btn btn-secondary btn-sm">↻ Actualizar</button>
+              <button id="clearRecentBtn" class="btn btn-secondary btn-sm" title="Limpiar conversiones viejas de la pantalla">Limpiar viejas</button>
             </div>
           </div>
 
@@ -183,17 +208,21 @@
               <div id="quickLookMeta" class="job-meta"></div>
             </div>
             <div class="job-actions">
+              <button id="quickLookOpenFolderBtn" class="btn btn-secondary btn-sm">Abrir carpeta</button>
               <button id="quickLookCopyBtn" class="btn btn-secondary btn-sm">Copiar .md</button>
               <a id="quickLookDownloadBtn" class="btn btn-primary btn-sm" href="#" download>Descargar .md</a>
               <button id="closeQuickLookBtn" class="btn btn-secondary btn-sm">Cerrar vista</button>
             </div>
+          </div>
+          <div id="quickLookPathsBox" class="path-notice-box" style="margin-top:10px;">
+            <div class="path-line"><span class="path-tag">Origen:</span> <code id="quickLookSourcePath"></code></div>
+            <div class="path-line"><span class="path-tag">Salida .md:</span> <code id="quickLookPath"></code></div>
           </div>
           <div class="viewer-toolbar" style="margin-top:12px;">
             <div class="tabs">
               <button class="tab active" data-qtab="rendered">Vista Markdown</button>
               <button class="tab" data-qtab="raw">Código crudo .md</button>
             </div>
-            <span id="quickLookPath" class="muted mono-small"></span>
           </div>
           <div id="quickLookRendered" class="tab-panel markdown-body quicklook-body"></div>
           <div id="quickLookRaw" class="tab-panel hidden">
@@ -209,13 +238,18 @@
             <div>
               <h2 id="batchTitle">eco_carpeta → eco_carpeta_md</h2>
               <div id="batchMeta" class="job-meta"></div>
-              <div id="batchOutputPathRow" class="batch-output-row"></div>
             </div>
             <div class="job-actions">
-              <button id="openOutputFolderBtn" class="btn btn-primary">Abrir carpeta _md</button>
+              <button id="openSourceFolderBtn" class="btn btn-secondary" title="Abrir la carpeta original desde donde se obtuvieron los archivos">Abrir carpeta origen</button>
+              <button id="openOutputFolderBtn" class="btn btn-primary" title="Abrir la carpeta resultante donde se guardaron los .md">Abrir carpeta _md</button>
               <a id="downloadBatchZipBtn" class="btn btn-secondary" href="#" download>Descargar _md.zip</a>
               <button id="cancelBatchBtn" class="btn btn-danger hidden">Cancelar cola</button>
             </div>
+          </div>
+
+          <div id="batchPathsBox" class="path-notice-box">
+            <div class="path-line"><span class="path-tag">📂 Origen:</span> <code id="batchSourcePathText"></code></div>
+            <div class="path-line"><span class="path-tag">📁 Convertido en:</span> <code id="batchOutputPathRow"></code></div>
           </div>
 
           <div class="progress-wrap">
@@ -224,6 +258,7 @@
             </div>
             <div class="progress-stats">
               <span id="batchProgressText">0 / 0 archivos</span>
+              <span id="batchLiveNow" class="live-now-text hidden"></span>
               <span id="batchLiveIndicator" class="live-dot hidden">Cola en vivo (SSE)</span>
             </div>
           </div>
@@ -231,12 +266,31 @@
           <div id="batchCounters" class="batch-counters"></div>
         </div>
 
-        <div class="card">
-          <div class="card-header-row">
-            <h2>Cola ordenada de documentos (respeta carpetas y orden original)</h2>
-            <input id="batchFilterInput" type="text" placeholder="Buscar archivo en la cola..." style="width:240px;" />
+        <!-- Always-visible real-time summary of unprocessed files -->
+        <div id="batchUnprocessedCard" class="card unprocessed-card hidden">
+          <div class="card-header-row" style="margin-bottom:6px;">
+            <h2 id="batchUnprocessedTitle">Resumen de archivos no procesados</h2>
+            <span id="batchUnprocessedBadge" class="badge badge-warn">0</span>
           </div>
-          <div id="batchItemsList" class="batch-items-list"></div>
+          <p id="batchUnprocessedSummaryText" class="unprocessed-summary-text"></p>
+          <div id="batchUnprocessedList" class="unprocessed-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row" style="flex-wrap:wrap;gap:8px;">
+            <div class="tabs" id="batchViewTabs">
+              <button class="tab active" data-bview="tree">🌳 Árbol en tiempo real (Tree)</button>
+              <button class="tab" data-bview="list">📋 Lista ordenada (#1..N)</button>
+              <button class="tab" data-bview="unprocessed">⚠️ No procesados (<span id="batchUnprocessedTabCount">0</span>)</button>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <input id="batchFilterInput" type="text" placeholder="Filtrar archivo o carpeta..." style="width:210px;" />
+              <button id="copyTreeBtn" type="button" class="btn btn-secondary btn-sm" title="Copiar resumen en formato árbol (tree)">Copiar árbol</button>
+            </div>
+          </div>
+          <div id="batchTreeView" class="tree-view"></div>
+          <div id="batchItemsList" class="batch-items-list hidden"></div>
+          <div id="batchUnprocessedTabPanel" class="batch-items-list hidden"></div>
         </div>
 
         <!-- Batch Item Quick Review Viewer -->
@@ -247,17 +301,21 @@
               <div id="batchPreviewMeta" class="job-meta"></div>
             </div>
             <div class="job-actions">
+              <button id="batchPreviewOpenFolderBtn" class="btn btn-secondary btn-sm">Abrir carpeta</button>
               <button id="batchPreviewCopyBtn" class="btn btn-secondary btn-sm">Copiar .md</button>
               <a id="batchPreviewDownloadBtn" class="btn btn-primary btn-sm" href="#" download>Descargar .md</a>
               <button id="closeBatchPreviewBtn" class="btn btn-secondary btn-sm">Ocultar</button>
             </div>
+          </div>
+          <div class="path-notice-box" style="margin-top:10px;">
+            <div class="path-line"><span class="path-tag">Origen:</span> <code id="batchPreviewSourcePath"></code></div>
+            <div class="path-line"><span class="path-tag">Salida .md:</span> <code id="batchPreviewPath"></code></div>
           </div>
           <div class="viewer-toolbar" style="margin-top:12px;">
             <div class="tabs">
               <button class="tab active" data-btab="rendered">Vista Markdown</button>
               <button class="tab" data-btab="raw">Código .md</button>
             </div>
-            <span id="batchPreviewPath" class="muted mono-small"></span>
           </div>
           <div id="batchPreviewRendered" class="tab-panel markdown-body quicklook-body"></div>
           <div id="batchPreviewRaw" class="tab-panel hidden">
@@ -275,10 +333,17 @@
               <div id="jobMeta" class="job-meta"></div>
             </div>
             <div class="job-actions">
+              <button id="openJobSourceFolderBtn" class="btn btn-secondary hidden" title="Abrir la carpeta donde estaba el archivo original">Abrir origen</button>
+              <button id="openJobFolderBtn" class="btn btn-secondary" title="Abrir la carpeta donde se guardó el archivo .md convertido">Abrir carpeta</button>
               <button id="copyMdBtn" class="btn btn-secondary">Copiar .md</button>
               <a id="downloadMdBtn" class="btn btn-primary" href="#" download>Descargar .md</a>
               <button id="cancelJobBtn" class="btn btn-danger hidden">Cancelar</button>
             </div>
+          </div>
+
+          <div id="jobPathsBox" class="path-notice-box">
+            <div class="path-line"><span class="path-tag">📄 Origen:</span> <code id="jobSourcePathText"></code></div>
+            <div class="path-line"><span class="path-tag">💾 Guardado en:</span> <code id="jobOutputPathText"></code></div>
           </div>
 
           <div class="progress-wrap">

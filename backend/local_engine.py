@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -19,32 +21,110 @@ from PIL import Image, ImageOps
 
 MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown"})
 PDF_EXTENSIONS = frozenset({".pdf"})
-IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif"})
-OFFICE_DOC_EXTENSIONS = frozenset({".docx", ".pptx", ".xlsx", ".xlsm"})
-TEXT_DOC_EXTENSIONS = frozenset(
+PYMUPDF_DOC_EXTENSIONS = frozenset({".xps", ".oxps", ".epub", ".fb2", ".cbz"})
+GIF_EXTENSIONS = frozenset({".gif"})
+IMAGE_EXTENSIONS = frozenset(
     {
-        ".txt",
-        ".csv",
-        ".tsv",
-        ".html",
-        ".htm",
-        ".rtf",
-        ".json",
-        ".xml",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".ini",
-        ".cfg",
-        ".rst",
-        ".log",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".jfif",
+        ".webp",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".ico",
+        ".ppm",
+        ".pgm",
+        ".pbm",
+        ".heic",
+        ".heif",
+        ".avif",
     }
 )
-DOC_EXTENSIONS = OFFICE_DOC_EXTENSIONS | TEXT_DOC_EXTENSIONS
-AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".wma", ".opus"})
-VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv"})
-VECTOR_MEDIA_EXTENSIONS = frozenset({".svg"})
-MULTIMEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS | VECTOR_MEDIA_EXTENSIONS
+WORD_OFFICE_EXTENSIONS = frozenset({".doc", ".docx", ".dot", ".dotx", ".docm", ".odt", ".rtf"})
+SLIDE_OFFICE_EXTENSIONS = frozenset({".ppt", ".pptx", ".pps", ".ppsx", ".pot", ".potx", ".pptm", ".odp"})
+SHEET_OFFICE_EXTENSIONS = frozenset({".xls", ".xlsx", ".xlsm", ".xlsb", ".xlt", ".xltx", ".ods"})
+OFFICE_DOC_EXTENSIONS = WORD_OFFICE_EXTENSIONS | SLIDE_OFFICE_EXTENSIONS | SHEET_OFFICE_EXTENSIONS
+CODE_DOC_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".jsx",
+        ".tsx",
+        ".java",
+        ".kt",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".go",
+        ".rs",
+        ".rb",
+        ".php",
+        ".sh",
+        ".bash",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".css",
+        ".scss",
+        ".less",
+        ".sql",
+        ".vue",
+        ".svelte",
+    }
+)
+TEXT_DOC_EXTENSIONS = (
+    frozenset(
+        {
+            ".txt",
+            ".csv",
+            ".tsv",
+            ".html",
+            ".htm",
+            ".xhtml",
+            ".json",
+            ".jsonl",
+            ".xml",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".ini",
+            ".cfg",
+            ".conf",
+            ".properties",
+            ".rst",
+            ".log",
+            ".tex",
+            ".bib",
+            ".adoc",
+            ".org",
+            ".mdx",
+        }
+    )
+    | CODE_DOC_EXTENSIONS
+)
+DOC_EXTENSIONS = OFFICE_DOC_EXTENSIONS | TEXT_DOC_EXTENSIONS | PYMUPDF_DOC_EXTENSIONS
+AUDIO_EXTENSIONS = frozenset(
+    {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".wma", ".opus", ".aiff", ".aif", ".amr", ".mid", ".midi"}
+)
+VIDEO_EXTENSIONS = frozenset(
+    {".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv", ".mpeg", ".mpg", ".flv", ".3gp", ".m2ts", ".mts"}
+)
+VECTOR_MEDIA_EXTENSIONS = frozenset({".svg", ".svgz"})
+MULTIMEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VECTOR_MEDIA_EXTENSIONS
+EXCLUDED_MULTIMEDIA_EXTENSIONS = GIF_EXTENSIONS | VIDEO_EXTENSIONS
+
+# Formats rendered FIRST to page PNG images and THEN converted from images to Markdown
+VISUAL_DOCUMENT_EXTENSIONS = OFFICE_DOC_EXTENSIONS | PYMUPDF_DOC_EXTENSIONS | VECTOR_MEDIA_EXTENSIONS
+VISUAL_PIPELINE_EXTENSIONS = (
+    PDF_EXTENSIONS | IMAGE_EXTENSIONS | VISUAL_DOCUMENT_EXTENSIONS
+)
 
 ALL_SCAN_EXTENSIONS = (
     MARKDOWN_EXTENSIONS
@@ -53,6 +133,52 @@ ALL_SCAN_EXTENSIONS = (
     | DOC_EXTENSIONS
     | MULTIMEDIA_EXTENSIONS
 )
+
+_SKIP_CATEGORY_HINTS: dict[str, tuple[frozenset[str], str]] = {
+    "gif": (
+        GIF_EXTENSIONS,
+        "GIF omitido ({ext}): las animaciones GIF no se convierten a Markdown.",
+    ),
+    "video": (
+        VIDEO_EXTENSIONS,
+        "Video omitido ({ext}): los archivos de video no se convierten a Markdown.",
+    ),
+    "archive": (
+        frozenset({".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz", ".cab"}),
+        "Archivo comprimido ({ext}): descomprímelo si deseas convertir los documentos internos.",
+    ),
+    "binary": (
+        frozenset({".exe", ".msi", ".dll", ".so", ".dylib", ".bin", ".iso", ".img", ".dmg", ".apk", ".jar", ".pyc", ".class", ".o", ".obj"}),
+        "Archivo binario o ejecutable ({ext}): no contiene un documento convertible a Markdown.",
+    ),
+    "database": (
+        frozenset({".db", ".sqlite", ".sqlite3", ".mdb", ".accdb", ".bak", ".dmp"}),
+        "Base de datos binaria ({ext}): formato no convertible directamente a Markdown.",
+    ),
+    "font": (
+        frozenset({".ttf", ".otf", ".woff", ".woff2", ".eot"}),
+        "Fuente tipográfica ({ext}): recurso de sistema no convertible a Markdown.",
+    ),
+    "design": (
+        frozenset({".psd", ".ai", ".indd", ".dwg", ".dxf", ".blend", ".fbx", ".stl", ".3ds", ".fig", ".sketch"}),
+        "Archivo de diseño/CAD propietario ({ext}): requiere exportarse primero a PDF o imagen.",
+    ),
+    "shortcut": (
+        frozenset({".lnk", ".url", ".desktop"}),
+        "Acceso directo del sistema ({ext}): no es un archivo de contenido.",
+    ),
+}
+
+
+def explain_skip_reason(path: Path) -> str:
+    """Return a concise Spanish summary explaining why a file is not converted."""
+    ext = path.suffix.lower()
+    if not ext:
+        return "Archivo sin extensión reconocible: omitido por seguridad."
+    for _group, (exts, template) in _SKIP_CATEGORY_HINTS.items():
+        if ext in exts:
+            return template.format(ext=ext)
+    return f"Formato '{ext}' no soportado para conversión a Markdown."
 
 
 def classify_file(path: Path) -> str:
@@ -70,8 +196,48 @@ def classify_file(path: Path) -> str:
     return "other"
 
 
+def find_libreoffice_path() -> str | None:
+    for candidate in ("soffice", "libreoffice"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    if platform.system().lower() == "windows":
+        for p in (
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ):
+            if Path(p).exists():
+                return p
+    return None
+
+
+def detect_ms_office_apps() -> dict[str, bool]:
+    if platform.system().lower() != "windows":
+        return {"word": False, "powerpoint": False, "excel": False}
+    roots = [
+        Path(r"C:\Program Files\Microsoft Office\root\Office16"),
+        Path(r"C:\Program Files (x86)\Microsoft Office\root\Office16"),
+        Path(r"C:\Program Files\Microsoft Office\Office16"),
+        Path(r"C:\Program Files (x86)\Microsoft Office\Office16"),
+        Path(r"C:\Program Files\Microsoft Office\Office15"),
+    ]
+    found = {"word": False, "powerpoint": False, "excel": False}
+    for root in roots:
+        if (root / "WINWORD.EXE").exists():
+            found["word"] = True
+        if (root / "POWERPNT.EXE").exists():
+            found["powerpoint"] = True
+        if (root / "EXCEL.EXE").exists():
+            found["excel"] = True
+    return found
+
+
+def find_ffmpeg_path() -> str | None:
+    return shutil.which("ffmpeg")
+
+
 def detect_local_capabilities() -> dict[str, bool]:
-    """Report which local PC processing libraries are installed and usable."""
+    """Report which local PC processing libraries and visual renderers are installed."""
 
     def _has(module_name: str) -> bool:
         try:
@@ -80,6 +246,7 @@ def detect_local_capabilities() -> dict[str, bool]:
         except Exception:
             return False
 
+    office_apps = detect_ms_office_apps()
     return {
         "pymupdf": True,
         "pymupdf4llm": _has("pymupdf4llm"),
@@ -91,6 +258,9 @@ def detect_local_capabilities() -> dict[str, bool]:
         "markdownify": _has("markdownify"),
         "mutagen": _has("mutagen"),
         "pillow": True,
+        "libreoffice": find_libreoffice_path() is not None,
+        "ms_office": any(office_apps.values()),
+        "ffmpeg": find_ffmpeg_path() is not None,
     }
 
 
@@ -122,30 +292,48 @@ class LocalOCREngine:
                 self._rapid_init_failed = True
                 return None
 
-    def extract_text(self, image_path: Path) -> tuple[str, str]:
-        """Return (extracted_text, engine_name). Runs 100% locally on CPU."""
+    def extract_text(self, image_path: Path, *, enhance_cnn: bool = False) -> tuple[str, str]:
+        """Return (extracted_text, engine_name). Runs 100% locally on CPU using CNN (PP-OCRv4)."""
         if not image_path.exists():
             return "", "none"
 
-        # 1. Primary: RapidOCR ONNX (fast, cross-platform, high accuracy)
-        ocr = self._get_rapid_ocr()
-        if ocr is not None:
+        target_path = image_path
+        tmp_enhanced: Path | None = None
+        if enhance_cnn:
             try:
-                # RapidOCR is not guaranteed concurrent-safe on one ONNX session across threads
-                with self._lock:
-                    result, _ = ocr(str(image_path))
-                text = self._format_rapidocr_result(result)
-                return text, "RapidOCR (Local CPU)"
+                from backend.pipeline.routing import enhance_image_for_cnn
+
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                    tmp_enhanced = Path(tmp.name)
+                enhance_image_for_cnn(image_path, tmp_enhanced)
+                target_path = tmp_enhanced
             except Exception:
-                pass
+                tmp_enhanced = None
+                target_path = image_path
 
-        # 2. Fallback: Built-in Windows 10/11 OCR via WinRT (zero extra binaries)
-        if platform.system().lower() == "windows":
-            win_text = self._run_windows_ocr(image_path)
-            if win_text:
-                return win_text, "Windows OCR (Local)"
+        try:
+            # 1. Primary: RapidOCR ONNX (PP-OCRv4 CNN — convolutional detection & recognition)
+            ocr = self._get_rapid_ocr()
+            if ocr is not None:
+                try:
+                    with self._lock:
+                        result, _ = ocr(str(target_path))
+                    text = self._format_rapidocr_result(result)
+                    label = "RapidOCR PP-OCRv4 (Mejor CNN)" if enhance_cnn else "RapidOCR CNN (Local)"
+                    return text, label
+                except Exception:
+                    pass
 
-        return "", "local-no-ocr"
+            # 2. Fallback: Built-in Windows 10/11 OCR via WinRT (zero extra binaries)
+            if platform.system().lower() == "windows":
+                win_text = self._run_windows_ocr(target_path)
+                if win_text:
+                    return win_text, "Windows OCR (Local)"
+
+            return "", "local-no-ocr"
+        finally:
+            if tmp_enhanced is not None:
+                tmp_enhanced.unlink(missing_ok=True)
 
     @staticmethod
     def _format_rapidocr_result(result: Any) -> str:
@@ -414,7 +602,7 @@ def extract_image_local_markdown(
 
     ocr_text = ""
     if enable_ocr:
-        ocr_text, ocr_label = ocr.extract_text(image_path)
+        ocr_text, ocr_label = ocr.extract_text(image_path, enhance_cnn=True)
         if ocr_label and ocr_label != "none":
             used_parts.insert(0, ocr_label)
 
@@ -703,8 +891,18 @@ def _convert_rtf_to_markdown(source_path: Path) -> tuple[str, str]:
     return f"# {source_path.stem}\n\n{cleaned}" if cleaned else f"# {source_path.stem}", "RTF Local"
 
 
-def _convert_svg_to_markdown(source_path: Path) -> tuple[str, str]:
-    raw = _read_text_with_fallback(source_path)
+def _convert_svg_to_markdown(
+    source_path: Path,
+    *,
+    enable_ocr: bool = True,
+    include_ascii: bool = True,
+    dpi: int = 160,
+    ocr_engine: LocalOCREngine | None = None,
+) -> tuple[str, str]:
+    if source_path.suffix.lower() == ".svgz":
+        raw = gzip.decompress(source_path.read_bytes()).decode("utf-8", errors="replace")
+    else:
+        raw = _read_text_with_fallback(source_path)
     texts: list[str] = []
     width = height = ""
     try:
@@ -725,9 +923,34 @@ def _convert_svg_to_markdown(source_path: Path) -> tuple[str, str]:
         sections.append(f"> Gráfico vectorial SVG · Dimensiones: `{width or '?'} × {height or '?'}`")
     if texts:
         sections.append("## Texto extraído del gráfico SVG\n\n" + "\n".join(f"- {t}" for t in texts))
+
+    # Render SVG -> PNG image first via PyMuPDF for visual ASCII/OCR enrichment
+    label_parts = ["SVG→Imagen→MD (Local)"]
+    try:
+        svg_bytes = raw.encode("utf-8", errors="replace")
+        with pymupdf.open(stream=svg_bytes, filetype="svg") as svg_doc:
+            pdf_bytes = svg_doc.convert_to_pdf()
+        with pymupdf.open("pdf", pdf_bytes) as pdf_doc:
+            if pdf_doc.page_count > 0:
+                with tempfile.TemporaryDirectory(prefix="tmd_svg_") as tmp_dir:
+                    png_path = Path(tmp_dir) / "svg_render.png"
+                    pdf_doc.load_page(0).get_pixmap(dpi=dpi, alpha=False).save(str(png_path))
+                    if enable_ocr and not texts:
+                        ocr = ocr_engine or get_default_ocr_engine()
+                        ocr_txt, ocr_lbl = ocr.extract_text(png_path)
+                        if ocr_txt:
+                            sections.append("## Texto OCR desde imagen renderizada\n\n" + ocr_txt)
+                            label_parts.append(ocr_lbl)
+                    if include_ascii:
+                        ascii_art = image_to_ascii(png_path, width=60, max_height=20)
+                        if ascii_art:
+                            sections.append(f"## Vista previa visual (ASCII)\n\n```ascii\n{ascii_art}\n```")
+    except Exception:
+        pass
+
     snippet = raw[:4000]
     sections.append(f"## Definición SVG\n\n```xml\n{snippet}\n```")
-    return _normalize_whitespace("\n\n".join(sections)), "SVG Local"
+    return _normalize_whitespace("\n\n".join(sections)), " + ".join(dict.fromkeys(label_parts))
 
 
 def _format_duration(seconds: float) -> str:
@@ -739,10 +962,23 @@ def _format_duration(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def _convert_multimedia_to_markdown(source_path: Path) -> tuple[str, str]:
+def _convert_multimedia_to_markdown(
+    source_path: Path,
+    *,
+    enable_ocr: bool = True,
+    include_ascii: bool = True,
+    dpi: int = 160,
+    ocr_engine: LocalOCREngine | None = None,
+) -> tuple[str, str]:
     ext = source_path.suffix.lower()
-    if ext == ".svg":
-        return _convert_svg_to_markdown(source_path)
+    if ext in VECTOR_MEDIA_EXTENSIONS:
+        return _convert_svg_to_markdown(
+            source_path,
+            enable_ocr=enable_ocr,
+            include_ascii=include_ascii,
+            dpi=dpi,
+            ocr_engine=ocr_engine,
+        )
 
     kind_label = "Audio" if ext in AUDIO_EXTENSIONS else "Video"
     size_bytes = source_path.stat().st_size if source_path.exists() else 0
@@ -792,7 +1028,73 @@ def _convert_multimedia_to_markdown(source_path: Path) -> tuple[str, str]:
     if len(tags_rows) > 1:
         sections.append("## Metadatos incrustados\n\n" + _rows_to_markdown_table(tags_rows))
 
+    # For Video files, extract keyframe images first via ffmpeg, then convert keyframes to MD (OCR + ASCII)
+    if ext in VIDEO_EXTENSIONS:
+        from backend.ingestors.visual_ingestor import extract_video_keyframes
+
+        with tempfile.TemporaryDirectory(prefix="tmd_video_frames_") as tmp_dir:
+            frames = extract_video_keyframes(source_path, Path(tmp_dir), max_frames=5)
+            if frames:
+                ocr = ocr_engine or get_default_ocr_engine()
+                frame_blocks: list[str] = []
+                for idx, frame_path in enumerate(frames, start=1):
+                    parts: list[str] = [f"### Fotograma {idx}"]
+                    if enable_ocr:
+                        ocr_txt, _ = ocr.extract_text(frame_path)
+                        if ocr_txt:
+                            parts.append("**Texto detectado (OCR):**\n\n" + ocr_txt)
+                    if include_ascii:
+                        ascii_art = image_to_ascii(frame_path, width=56, max_height=18)
+                        if ascii_art:
+                            parts.append(f"```ascii\n{ascii_art}\n```")
+                    frame_blocks.append("\n\n".join(parts))
+                if frame_blocks:
+                    sections.append(
+                        f"## Fotogramas extraídos ({len(frames)} imágenes → MD)\n\n"
+                        + "\n\n---\n\n".join(frame_blocks)
+                    )
+                return (
+                    _normalize_whitespace("\n\n".join(sections)),
+                    f"FFmpeg ({len(frames)} frames→MD) + Mutagen",
+                )
+
     return _normalize_whitespace("\n\n".join(sections)), "Mutagen Multimedia (Local)"
+
+
+def _convert_pdf_file_locally(
+    pdf_path: Path,
+    *,
+    enable_ocr: bool = True,
+    include_ascii: bool = True,
+    dpi: int = 160,
+    ocr_engine: LocalOCREngine | None = None,
+    prefix_label: str = "",
+) -> tuple[str, str]:
+    """Render PDF pages to PNG images and convert each page in strict 1..N order."""
+    with pymupdf.open(pdf_path) as doc:
+        total = doc.page_count
+    chunks: list[str] = []
+    used_labels: list[str] = [prefix_label] if prefix_label else []
+    with tempfile.TemporaryDirectory(prefix="tmd_local_pdf_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for page_num in range(1, total + 1):
+            img_path: Path | None = None
+            with pymupdf.open(pdf_path) as doc:
+                page = doc.load_page(page_num - 1)
+                img_path = tmp_root / f"page_{page_num:04d}.png"
+                page.get_pixmap(dpi=dpi, alpha=False).save(str(img_path))
+            page_md, label = extract_pdf_page_local_markdown(
+                pdf_path,
+                page_num,
+                img_path,
+                enable_ocr=enable_ocr,
+                include_ascii=include_ascii,
+                ocr_engine=ocr_engine,
+            )
+            used_labels.append(label)
+            chunks.append(f"<!-- page:{page_num} -->\n\n{page_md}")
+    combined_label = " + ".join(dict.fromkeys(l for l in used_labels if l)) or "PyMuPDF4LLM (Local)"
+    return ("\n\n---\n\n".join(chunks) + "\n") if chunks else "", combined_label
 
 
 def convert_file_locally(
@@ -802,82 +1104,116 @@ def convert_file_locally(
     include_ascii: bool = True,
     dpi: int = 160,
     ocr_engine: LocalOCREngine | None = None,
+    model_tier: str | None = None,
 ) -> tuple[str, str]:
-    """Convert any supported local file directly to Markdown completely offline."""
+    """Convert any supported local file to Markdown completely offline.
+
+    Applies tiered optimization:
+    - Images / SVG -> best CNN preprocessing + RapidOCR PP-OCRv4 CNN.
+    - PDFs / Presentations -> balanced medium tier (or promoted high CNN if heavy/HD-rich).
+    - Word / Spreadsheets / Text -> lightweight small tier (promoted if heavy/HD-rich).
+    - GIFs / Videos -> rejected (not converted to Markdown).
+    """
     ext = source_path.suffix.lower()
+
+    if ext in EXCLUDED_MULTIMEDIA_EXTENSIONS:
+        raise ValueError(explain_skip_reason(source_path))
 
     # 1. Existing Markdown files are preserved completely untouched
     if ext in MARKDOWN_EXTENSIONS:
         return _read_text_with_fallback(source_path), "Markdown original (sin cambios)"
 
-    # 2. Standalone images
+    # 2. Standalone images (supports multi-frame TIFF + HEIC/AVIF via ffmpeg fallback)
     if ext in IMAGE_EXTENSIONS:
-        return extract_image_local_markdown(
+        from backend.ingestors.image_ingestor import decode_image_frames
+
+        with tempfile.TemporaryDirectory(prefix="tmd_img_frames_") as tmp_dir:
+            frames = decode_image_frames(source_path, Path(tmp_dir))
+            if len(frames) > 1:
+                chunks: list[str] = []
+                used_labels: list[str] = []
+                for idx, frame_path in enumerate(frames, start=1):
+                    md_part, lbl = extract_image_local_markdown(
+                        frame_path,
+                        title=f"{source_path.stem} — Página {idx}",
+                        enable_ocr=enable_ocr,
+                        include_ascii=include_ascii,
+                        ocr_engine=ocr_engine,
+                    )
+                    used_labels.append(lbl)
+                    chunks.append(f"<!-- page:{idx} -->\n\n{md_part}")
+                return "\n\n---\n\n".join(chunks) + "\n", " + ".join(dict.fromkeys(used_labels))
+            target_img = frames[0] if frames else source_path
+            return extract_image_local_markdown(
+                target_img,
+                title=source_path.stem,
+                enable_ocr=enable_ocr,
+                include_ascii=include_ascii,
+                ocr_engine=ocr_engine,
+            )
+
+    # 3. PDFs (full ordered multi-page local conversion via page PNG images)
+    if ext in PDF_EXTENSIONS:
+        return _convert_pdf_file_locally(
             source_path,
-            title=source_path.stem,
             enable_ocr=enable_ocr,
             include_ascii=include_ascii,
+            dpi=dpi,
             ocr_engine=ocr_engine,
         )
 
-    # 3. PDFs (full ordered multi-page local conversion)
-    if ext in PDF_EXTENSIONS:
-        with pymupdf.open(source_path) as doc:
-            total = doc.page_count
-        chunks: list[str] = []
-        used_labels: list[str] = []
-        with tempfile.TemporaryDirectory(prefix="tmd_local_pdf_") as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            for page_num in range(1, total + 1):
-                img_path: Path | None = None
-                if enable_ocr or include_ascii:
-                    with pymupdf.open(source_path) as doc:
-                        page = doc.load_page(page_num - 1)
-                        text_len = sum(1 for c in (page.get_text("text") or "") if c.isalnum())
-                        has_vis = bool(page.get_images(full=False) or page.get_drawings())
-                        if text_len < 40 or has_vis:
-                            img_path = tmp_root / f"page_{page_num:04d}.png"
-                            page.get_pixmap(dpi=dpi, alpha=False).save(str(img_path))
-                page_md, label = extract_pdf_page_local_markdown(
-                    source_path,
-                    page_num,
-                    img_path,
-                    enable_ocr=enable_ocr,
-                    include_ascii=include_ascii,
-                    ocr_engine=ocr_engine,
-                )
-                used_labels.append(label)
-                chunks.append(f"<!-- page:{page_num} -->\n\n{page_md}")
-        combined_label = " + ".join(dict.fromkeys(used_labels)) if used_labels else "PyMuPDF4LLM (Local)"
-        return ("\n\n---\n\n".join(chunks) + "\n") if chunks else "", combined_label
-
-    # 4. Office documents
-    if ext == ".docx":
+    # 4. Structured modern Office documents (.docx/.pptx/.xlsx/.xlsm):
+    #    preserve exact headings/tables/slides/sheets + OCR on embedded images
+    if ext in {".docx", ".docm", ".dotx"}:
         return _convert_docx_to_markdown(source_path, enable_ocr=enable_ocr, ocr_engine=ocr_engine)
-    if ext == ".pptx":
+    if ext in {".pptx", ".pptm", ".ppsx", ".potx"}:
         return _convert_pptx_to_markdown(source_path, enable_ocr=enable_ocr, ocr_engine=ocr_engine)
-    if ext in {".xlsx", ".xlsm"}:
+    if ext in {".xlsx", ".xlsm", ".xltx"}:
         return _convert_xlsx_to_markdown(source_path)
 
-    # 5. Text / Web / Tabular / Structured formats
+    # 5. Legacy Office (.doc, .ppt, .xls, .xlsb, .odt, .odp, .ods) & PyMuPDF eBooks/XPS
+    #    converted FIRST to PDF -> PNG images -> Markdown!
+    if ext in (OFFICE_DOC_EXTENSIONS - {".rtf"}) | PYMUPDF_DOC_EXTENSIONS:
+        from backend.ingestors.visual_ingestor import convert_document_to_pdf
+
+        pdf_path, renderer_label = convert_document_to_pdf(source_path)
+        return _convert_pdf_file_locally(
+            pdf_path,
+            enable_ocr=enable_ocr,
+            include_ascii=include_ascii,
+            dpi=dpi,
+            ocr_engine=ocr_engine,
+            prefix_label=f"{renderer_label}→Imágenes→MD",
+        )
+
+    # 6. Text / Web / Tabular / Structured / Code formats
     if ext in {".csv", ".tsv"}:
         return _convert_csv_to_markdown(source_path)
-    if ext in {".html", ".htm"}:
+    if ext in {".html", ".htm", ".xhtml"}:
         return _convert_html_to_markdown(source_path)
     if ext == ".rtf":
         return _convert_rtf_to_markdown(source_path)
-    if ext in {".txt", ".log", ".rst"}:
+    if ext in {".txt", ".log", ".rst", ".adoc", ".org", ".mdx", ".tex", ".bib"}:
         body = _normalize_whitespace(_read_text_with_fallback(source_path))
         if not body:
             return f"# {source_path.stem}\n\n*Archivo de texto vacío.*", "Texto Local"
         return body, "Texto Local"
-    if ext in {".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg"}:
+    if ext in (
+        {".json", ".jsonl", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties"}
+        | CODE_DOC_EXTENSIONS
+    ):
         lang = ext.lstrip(".")
         body = _read_text_with_fallback(source_path).strip()
         return f"# {source_path.stem}\n\n```{lang}\n{body}\n```", f"{lang.upper()} Local"
 
-    # 6. Multimedia (SVG / Audio / Video)
+    # 7. Multimedia (SVG / Audio / Video)
     if ext in MULTIMEDIA_EXTENSIONS:
-        return _convert_multimedia_to_markdown(source_path)
+        return _convert_multimedia_to_markdown(
+            source_path,
+            enable_ocr=enable_ocr,
+            include_ascii=include_ascii,
+            dpi=dpi,
+            ocr_engine=ocr_engine,
+        )
 
     raise ValueError(f"Formato '{ext}' no soportado para conversión local.")

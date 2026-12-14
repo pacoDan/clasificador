@@ -6,10 +6,12 @@ from backend.ingestors.base import BaseIngestor
 from backend.ingestors.document_ingestor import DirectDocumentIngestor
 from backend.ingestors.image_ingestor import ImageIngestor
 from backend.ingestors.pdf_ingestor import PdfIngestor
+from backend.ingestors.visual_ingestor import VisualDocumentIngestor
 
 _INGESTORS: list[BaseIngestor] = [
     PdfIngestor(),
     ImageIngestor(),
+    VisualDocumentIngestor(),
     DirectDocumentIngestor(),
 ]
 

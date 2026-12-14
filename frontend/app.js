@@ -28,6 +28,7 @@
       capabilities: {},
     },
     selectedFile: null,
+    selectedLocalFilePath: "",
     jobs: [],
     batches: [],
     recentItems: [],
@@ -46,6 +47,7 @@
     activeBatchId: null,
     activeBatch: null,
     batchItems: [],
+    batchViewMode: "tree", // "tree" | "list" | "unprocessed"
     selectedBatchItemId: null,
     batchPreviewMarkdown: "",
     batchPreviewTab: "rendered",
@@ -56,6 +58,7 @@
     quickLookMarkdown: "",
     quickLookTab: "rendered",
     recentEventSource: null,
+    toastTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -183,10 +186,50 @@
     return map[cat] || String(cat || "").toUpperCase();
   }
 
+  function formatTierBadge(tier, routingReason) {
+    const map = {
+      best_cnn: { cls: "tier-best_cnn", text: "🧠 Mejor CNN" },
+      medium: { cls: "tier-medium", text: "⚖️ Medio" },
+      small: { cls: "tier-small", text: "⚡ Pequeño" },
+    };
+    const info = map[tier];
+    if (!info) return "";
+    const promoted = String(routingReason || "").toLowerCase().includes("promovid");
+    const suffix = promoted ? " ⬆" : "";
+    return `<span class="tier-pill ${info.cls}" title="${escapeHtml(routingReason || info.text)}">${info.text}${suffix}</span>`;
+  }
+
   function computeOutputFolderHint(rawPath) {
     const trimmed = (rawPath || "").trim().replace(/[\\/]+$/, "");
     if (!trimmed) return "";
     return `${trimmed}_md`;
+  }
+
+  function computeLocalFileOutputHint(rawPath) {
+    const trimmed = (rawPath || "").trim();
+    if (!trimmed) return "";
+    const sepIdx = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+    const dir = sepIdx >= 0 ? trimmed.slice(0, sepIdx + 1) : "";
+    const fname = sepIdx >= 0 ? trimmed.slice(sepIdx + 1) : trimmed;
+    const dotIdx = fname.lastIndexOf(".");
+    const stem = dotIdx > 0 ? fname.slice(0, dotIdx) : fname;
+    const ext = dotIdx > 0 ? fname.slice(dotIdx).toLowerCase() : "";
+    if (ext === ".md" || ext === ".markdown") {
+      return `${dir}${stem}_copia.md`;
+    }
+    return `${dir}${stem}.md`;
+  }
+
+  function showToast(message, isWarn = false) {
+    const el = $("toastBanner");
+    if (!el) return;
+    el.textContent = message;
+    el.className = isWarn ? "toast-banner toast-warn" : "toast-banner";
+    el.classList.remove("hidden");
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.classList.add("hidden");
+    }, 4200);
   }
 
   function renderMarkdownToHtml(mdText) {
@@ -410,6 +453,9 @@
       ["pymupdf4llm", "PyMuPDF4LLM (PDF)"],
       ["rapidocr", "RapidOCR ONNX (Imágenes)"],
       ["windows_ocr", "Windows OCR"],
+      ["ms_office", "MS Office → Imágenes"],
+      ["libreoffice", "LibreOffice → Imágenes"],
+      ["ffmpeg", "FFmpeg Video → Imágenes"],
       ["python_docx", "Word (.docx)"],
       ["python_pptx", "PowerPoint (.pptx)"],
       ["openpyxl", "Excel (.xlsx)"],
@@ -617,6 +663,9 @@
       state.quickLookMarkdown = content;
       $("quickLookTitle").textContent = `${item.original_filename}  →  ${item.output_filename}`;
       $("quickLookMeta").textContent = `${formatCatEs(item.file_category)} · ${item.processor_label || formatStatusEs(item.status)} · ${content.length.toLocaleString()} caracteres`;
+      if ($("quickLookSourcePath")) {
+        $("quickLookSourcePath").textContent = item.source_path || item.relative_path || item.original_filename;
+      }
       $("quickLookPath").textContent = item.output_path;
       $("quickLookDownloadBtn").href = dlUrl || "#";
       $("quickLookDownloadBtn").setAttribute("download", item.output_filename);
@@ -649,6 +698,90 @@
     es.addEventListener("recent_markdown_added", () => {
       loadRecentMarkdown().catch(() => {});
     });
+    es.addEventListener("conversions_cleared", () => {
+      loadRecentMarkdown().catch(() => {});
+      loadBatches().catch(() => {});
+      loadJobs().catch(() => {});
+    });
+  }
+
+  async function clearOldConversionsScreen() {
+    const btn = $("clearScreenBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Limpiando…";
+    }
+    try {
+      const res = await apiJson("/api/conversions/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "all" }),
+      });
+
+      // Reset screen state (preserving any actively running batch/job)
+      const batchRunning =
+        state.activeBatch && ["queued", "running"].includes(state.activeBatch.status);
+      const jobRunning =
+        state.activeJob && ["queued", "running"].includes(state.activeJob.status);
+
+      if (!batchRunning) {
+        closeBatchEventSource();
+        state.activeBatchId = null;
+        state.activeBatch = null;
+        state.batchItems = [];
+        state.selectedBatchItemId = null;
+        $("batchPreviewCard").classList.add("hidden");
+      }
+      if (!jobRunning) {
+        closeEventSource();
+        state.activeJobId = null;
+        state.activeJob = null;
+        state.pagesByNum.clear();
+      }
+
+      state.selectedRecentId = null;
+      state.quickLookMarkdown = "";
+      $("quickLookCard").classList.add("hidden");
+
+      // Clear sidebar inputs & previews
+      $("folderPathInput").value = "";
+      $("folderOutputHint").classList.add("hidden");
+      $("scanSummaryBox").classList.add("hidden");
+      $("folderError").classList.add("hidden");
+      if ($("filePathInput")) $("filePathInput").value = "";
+      if ($("fileOriginHint")) $("fileOriginHint").classList.add("hidden");
+      state.selectedFile = null;
+      state.selectedLocalFilePath = "";
+      $("dropzoneLabel").innerHTML =
+        'Arrastra un <strong>PDF, Word, PPT, Excel, Imagen, Video o .md</strong><br /><span>o haz clic para seleccionar</span>';
+      $("startJobBtn").disabled = true;
+      $("uploadError").classList.add("hidden");
+      if ($("recentSearchInput")) $("recentSearchInput").value = "";
+      if ($("batchFilterInput")) $("batchFilterInput").value = "";
+
+      await Promise.all([loadBatches(), loadJobs(), loadRecentMarkdown()]);
+      if (!batchRunning && !jobRunning) {
+        showWorkspace("recent");
+      }
+
+      const activeKept = (res.kept_active_batches || 0) + (res.kept_active_jobs || 0);
+      const totalCleared = (res.cleared_batches || 0) + (res.cleared_jobs || 0);
+      let msg =
+        totalCleared > 0
+          ? `Pantalla limpiada (${res.cleared_batches} carpeta(s) y ${res.cleared_jobs} archivo(s) anteriores quitados). Tus archivos _md en disco siguen intactos.`
+          : "Pantalla limpia (no había conversiones anteriores guardadas).";
+      if (activeKept > 0) {
+        msg += ` Se mantuvieron ${activeKept} proceso(s) aún en ejecución.`;
+      }
+      showToast(msg);
+    } catch (err) {
+      showToast(`No se pudo limpiar la pantalla: ${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Limpiar pantalla";
+      }
+    }
   }
 
   // ── Folder Batches (Ordered Message Queue) ─────────────────────────────────
@@ -756,6 +889,132 @@
     es.addEventListener("batch_updated", onBatchEvent);
   }
 
+  function getUnprocessedItems(batch, items) {
+    const isStopped = batch && ["cancelled", "failed"].includes(batch.status);
+    const result = [];
+    for (const it of items) {
+      if (it.status === "skipped") {
+        result.push({
+          item: it,
+          kind: "skipped",
+          reason: it.skip_reason || "Formato no soportado para conversión a Markdown.",
+        });
+      } else if (it.status === "error") {
+        result.push({
+          item: it,
+          kind: "error",
+          reason: it.error_message || "Error inesperado durante la conversión.",
+        });
+      } else if (isStopped && it.status === "queued") {
+        result.push({
+          item: it,
+          kind: "cancelled",
+          reason: "No procesado porque el lote se detuvo/canceló antes de llegar a este archivo.",
+        });
+      }
+    }
+    return result;
+  }
+
+  function statusTreeIcon(status) {
+    const map = {
+      done: "✅",
+      copied_md: "📄",
+      processing: "🔄",
+      queued: "⏳",
+      skipped: "⏭️",
+      error: "❌",
+    };
+    return map[status] || "•";
+  }
+
+  function buildTreeRoot(items) {
+    const root = { name: "", folders: new Map(), files: [] };
+    for (const it of items) {
+      const parts = String(it.relative_path || it.original_filename).split("/").filter(Boolean);
+      let node = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        if (!node.folders.has(seg)) {
+          node.folders.set(seg, { name: seg, folders: new Map(), files: [] });
+        }
+        node = node.folders.get(seg);
+      }
+      node.files.push(it);
+    }
+    return root;
+  }
+
+  function computeTreeStats(node) {
+    let total = 0;
+    let processed = 0;
+    let unprocessed = 0;
+    for (const f of node.files) {
+      total++;
+      if (f.status === "done" || f.status === "copied_md") processed++;
+      else if (f.status === "skipped" || f.status === "error") unprocessed++;
+    }
+    for (const sub of node.folders.values()) {
+      const st = computeTreeStats(sub);
+      total += st.total;
+      processed += st.processed;
+      unprocessed += st.unprocessed;
+    }
+    return { total, processed, unprocessed };
+  }
+
+  function buildAsciiTreeText() {
+    const b = state.activeBatch;
+    if (!b) return "";
+    const lines = [
+      `📁 ${b.folder_name}  →  ${b.folder_name}_md`,
+      `Origen: ${b.source_folder_path}`,
+      `Destino: ${b.output_folder_path}`,
+      `Resumen: ${b.completed_files}/${b.total_files} procesados (${Math.max(0, b.completed_files - b.copied_md_files)} convertidos, ${b.copied_md_files} .md intactos, ${b.skipped_files} omitidos, ${b.failed_files} errores)`,
+      "",
+    ];
+    const root = buildTreeRoot(state.batchItems);
+    const walk = (node, prefix) => {
+      const entries = [
+        ...Array.from(node.folders.values()).map((f) => ({ type: "folder", value: f })),
+        ...node.files.map((f) => ({ type: "file", value: f })),
+      ];
+      entries.forEach((entry, idx) => {
+        const isLast = idx === entries.length - 1;
+        const branch = isLast ? "└── " : "├── ";
+        const childPrefix = prefix + (isLast ? "    " : "│   ");
+        if (entry.type === "folder") {
+          const st = computeTreeStats(entry.value);
+          lines.push(`${prefix}${branch}📁 ${entry.value.name}/ (${st.processed}/${st.total} procesados)`);
+          walk(entry.value, childPrefix);
+        } else {
+          const it = entry.value;
+          const icon = statusTreeIcon(it.status);
+          const arrow = it.output_filename ? ` → ${it.output_filename}` : "";
+          const note =
+            it.status === "skipped"
+              ? ` [Omitido: ${it.skip_reason || "no compatible"}]`
+              : it.status === "error"
+              ? ` [Error: ${it.error_message || "fallo"}]`
+              : it.processor_label
+              ? ` [${it.processor_label}]`
+              : ` [${formatStatusEs(it.status)}]`;
+          lines.push(`${prefix}${branch}${icon} ${it.original_filename}${arrow}${note}`);
+        }
+      });
+    };
+    walk(root, "");
+
+    const unproc = getUnprocessedItems(b, state.batchItems);
+    if (unproc.length) {
+      lines.push("", `Archivos no procesados (${unproc.length}):`);
+      for (const u of unproc) {
+        lines.push(`- ${u.item.relative_path}: ${u.reason}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
   function renderActiveBatch() {
     const b = state.activeBatch;
     if (!b) return;
@@ -763,30 +1022,288 @@
     $("batchTitle").textContent = `📁 ${b.folder_name}  →  ${b.folder_name}_md`;
     const modeLabel = b.processing_mode === "local" ? "Procesamiento Local (PC)" : `Pool IA (${b.execution_mode})`;
     $("batchMeta").textContent = `Estado: ${formatStatusEs(b.status)} · Motor: ${modeLabel} · Cola: ${b.queue_concurrency} worker(s) · ${b.dpi} DPI`;
+
+    if ($("batchSourcePathText")) {
+      $("batchSourcePathText").textContent = b.is_local_disk_output
+        ? b.source_folder_path
+        : `${b.folder_name} (subida desde navegador · copia local en ${b.source_folder_path})`;
+    }
     $("batchOutputPathRow").textContent = b.is_local_disk_output
-      ? `Guardado automáticamente en: ${b.output_folder_path}`
-      : `Carpeta espejada lista para descargar en ZIP (${b.folder_name}_md.zip)`;
+      ? b.output_folder_path
+      : `${b.output_folder_path} (disponible también en ZIP: ${b.folder_name}_md.zip)`;
 
     const processed = b.completed_files + b.failed_files + b.skipped_files;
     const pct = b.total_files > 0 ? Math.round((processed / b.total_files) * 100) : 0;
     $("batchProgressFill").style.width = `${pct}%`;
-    $("batchProgressText").textContent = `${processed} / ${b.total_files} archivos procesados (${pct}%)`;
+    $("batchProgressText").textContent = `${processed} / ${b.total_files} archivos evaluados (${pct}%) · ${b.completed_files} procesados`;
+
+    const currentlyProcessing = state.batchItems.filter((it) => it.status === "processing");
+    const queuedCount = state.batchItems.filter((it) => it.status === "queued").length;
+    const liveNowEl = $("batchLiveNow");
+    if (liveNowEl) {
+      if (currentlyProcessing.length) {
+        const names = currentlyProcessing.map((x) => x.relative_path).join(", ");
+        liveNowEl.textContent = `🔄 Procesando ahora: ${names}`;
+        liveNowEl.classList.remove("hidden");
+      } else {
+        liveNowEl.classList.add("hidden");
+      }
+    }
 
     const isRunning = b.status === "queued" || b.status === "running";
     $("cancelBatchBtn").classList.toggle("hidden", !isRunning);
-    $("openOutputFolderBtn").classList.toggle("hidden", !b.is_local_disk_output);
+    $("openOutputFolderBtn").classList.remove("hidden");
+    if ($("openSourceFolderBtn")) {
+      $("openSourceFolderBtn").classList.remove("hidden");
+    }
     $("downloadBatchZipBtn").href = apiUrlWithKey(`/api/folders/${b.id}/download-zip`);
     $("downloadBatchZipBtn").setAttribute("download", `${b.folder_name}_md.zip`);
 
     const convertedOnly = Math.max(0, b.completed_files - b.copied_md_files);
+    const unprocList = getUnprocessedItems(b, state.batchItems);
     $("batchCounters").innerHTML = `
+      <span class="badge badge-neutral">Total: ${b.total_files}</span>
       <span class="badge badge-ok">Convertidos a .md: ${convertedOnly}</span>
-      <span class="badge badge-local">.md originales sin cambios: ${b.copied_md_files}</span>
-      <span class="badge badge-neutral">Omitidos: ${b.skipped_files}</span>
-      <span class="badge ${b.failed_files > 0 ? "badge-warn" : "badge-neutral"}">Errores: ${b.failed_files}</span>
+      <span class="badge badge-local">.md intactos: ${b.copied_md_files}</span>
+      ${currentlyProcessing.length ? `<span class="badge badge-local">En proceso: ${currentlyProcessing.length}</span>` : ""}
+      ${queuedCount > 0 && isRunning ? `<span class="badge badge-neutral">En cola: ${queuedCount}</span>` : ""}
+      <span class="badge ${unprocList.length > 0 ? "badge-warn" : "badge-ok"}">No procesados: ${unprocList.length}</span>
     `;
 
+    renderUnprocessedSummary(b, unprocList);
+    renderBatchViewPanels();
+  }
+
+  function renderUnprocessedSummary(batch, unprocList) {
+    const card = $("batchUnprocessedCard");
+    const tabCount = $("batchUnprocessedTabCount");
+    if (tabCount) tabCount.textContent = String(unprocList.length);
+    if (!card) return;
+
+    const titleEl = $("batchUnprocessedTitle");
+    const badgeEl = $("batchUnprocessedBadge");
+    const summaryEl = $("batchUnprocessedSummaryText");
+    const listEl = $("batchUnprocessedList");
+
+    card.classList.remove("hidden");
+    if (!unprocList.length) {
+      card.classList.add("all-ok");
+      titleEl.textContent = "Resumen de archivos no procesados";
+      badgeEl.className = "badge badge-ok";
+      badgeEl.textContent = "0 no procesados";
+      const isDone = !["queued", "running"].includes(batch.status);
+      summaryEl.textContent = isDone
+        ? `✓ Todos los archivos de '${batch.folder_name}' (${batch.completed_files}/${batch.total_files}) fueron procesados sin omitidos ni errores.`
+        : "✓ Sin archivos omitidos ni errores hasta el momento.";
+      listEl.innerHTML = "";
+      listEl.classList.add("hidden");
+      return;
+    }
+
+    card.classList.remove("all-ok");
+    const skippedCount = unprocList.filter((u) => u.kind === "skipped").length;
+    const errorCount = unprocList.filter((u) => u.kind === "error").length;
+    const cancelledCount = unprocList.filter((u) => u.kind === "cancelled").length;
+
+    const extCounts = new Map();
+    for (const u of unprocList) {
+      const name = u.item.original_filename || "";
+      const dot = name.lastIndexOf(".");
+      const ext = dot > 0 ? name.slice(dot).toLowerCase() : "(sin ext)";
+      extCounts.set(ext, (extCounts.get(ext) || 0) + 1);
+    }
+    const extSummary = Array.from(extCounts.entries())
+      .map(([ext, cnt]) => `${ext} (${cnt})`)
+      .join(", ");
+
+    const parts = [];
+    if (skippedCount) parts.push(`${skippedCount} omitido(s) por formato no compatible`);
+    if (errorCount) parts.push(`${errorCount} con error de conversión`);
+    if (cancelledCount) parts.push(`${cancelledCount} pendiente(s) al cancelar`);
+
+    titleEl.textContent = "Resumen de archivos no procesados";
+    badgeEl.className = "badge badge-warn";
+    badgeEl.textContent = `${unprocList.length} no procesado(s)`;
+    summaryEl.textContent = `${unprocList.length} archivo(s) no fueron procesados: ${parts.join(" · ")}. Extensiones afectadas: ${extSummary}.`;
+    listEl.classList.remove("hidden");
+    listEl.innerHTML = unprocList
+      .map(({ item, kind, reason }) => {
+        const badgeCls = kind === "error" ? "st-error" : "st-skipped";
+        const badgeTxt = kind === "error" ? "Error" : kind === "cancelled" ? "Cancelado" : "Omitido";
+        const retryBtn =
+          kind === "error"
+            ? `<button class="btn btn-secondary btn-sm" data-batch-action="retry" data-item-id="${item.id}">Reintentar</button>`
+            : "";
+        return `
+          <div class="unprocessed-row">
+            <div class="unprocessed-row-main">
+              <div class="unprocessed-row-path">${escapeHtml(item.relative_path)}</div>
+              <div class="unprocessed-row-reason">${escapeHtml(reason)}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="status-badge ${badgeCls}">${badgeTxt}</span>
+              ${retryBtn}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderBatchViewPanels() {
+    $("batchTreeView").classList.toggle("hidden", state.batchViewMode !== "tree");
+    $("batchItemsList").classList.toggle("hidden", state.batchViewMode !== "list");
+    if ($("batchUnprocessedTabPanel")) {
+      $("batchUnprocessedTabPanel").classList.toggle("hidden", state.batchViewMode !== "unprocessed");
+    }
+    renderBatchTree();
     renderBatchItems();
+    renderBatchUnprocessedTab();
+  }
+
+  function renderBatchTree() {
+    const container = $("batchTreeView");
+    const b = state.activeBatch;
+    if (!container || !b) return;
+    const filter = ($("batchFilterInput")?.value || "").trim().toLowerCase();
+    const visible = state.batchItems.filter((it) => {
+      if (!filter) return true;
+      return (
+        it.relative_path.toLowerCase().includes(filter) ||
+        it.output_relative_path.toLowerCase().includes(filter) ||
+        it.file_category.toLowerCase().includes(filter) ||
+        (it.skip_reason || "").toLowerCase().includes(filter) ||
+        (it.error_message || "").toLowerCase().includes(filter)
+      );
+    });
+
+    if (!visible.length) {
+      container.innerHTML = `<div class="empty-hint">No hay archivos que coincidan con el filtro.</div>`;
+      return;
+    }
+
+    const root = buildTreeRoot(visible);
+    const rootStats = computeTreeStats(root);
+    const rowsHtml = [
+      `<div class="tree-root-header">
+        <span>📁 ${escapeHtml(b.folder_name)}/  →  ${escapeHtml(b.folder_name)}_md/</span>
+        <span class="tree-folder-stats">${rootStats.processed}/${rootStats.total} procesados${rootStats.unprocessed ? ` · ${rootStats.unprocessed} no procesados` : ""}</span>
+      </div>`,
+    ];
+
+    const renderNode = (node, prefix) => {
+      const entries = [
+        ...Array.from(node.folders.values()).map((f) => ({ type: "folder", value: f })),
+        ...node.files.map((f) => ({ type: "file", value: f })),
+      ];
+      entries.forEach((entry, idx) => {
+        const isLast = idx === entries.length - 1;
+        const branch = isLast ? "└── " : "├── ";
+        const childPrefix = prefix + (isLast ? "    " : "│   ");
+
+        if (entry.type === "folder") {
+          const st = computeTreeStats(entry.value);
+          rowsHtml.push(`
+            <div class="tree-node">
+              <div class="tree-node-left">
+                <span class="tree-prefix">${escapeHtml(prefix + branch)}</span>
+                <span class="tree-folder-name">📁 ${escapeHtml(entry.value.name)}/</span>
+                <span class="tree-folder-stats">(${st.processed}/${st.total} procesados${st.unprocessed ? ` · ${st.unprocessed} no proc.` : ""})</span>
+              </div>
+            </div>
+          `);
+          renderNode(entry.value, childPrefix);
+        } else {
+          const it = entry.value;
+          const canPreview = it.status === "done" || it.status === "copied_md";
+          const selected = it.id === state.selectedBatchItemId ? "selected" : "";
+          const procCls = it.status === "processing" ? "is-processing" : "";
+          const clickCls = canPreview ? "tree-clickable" : "";
+          const dur = it.duration_ms != null ? `${(it.duration_ms / 1000).toFixed(1)}s` : "";
+          const arrowHtml = it.output_filename
+            ? `<span class="tree-file-arrow">→</span><span class="tree-file-out">${escapeHtml(it.output_filename)}</span>`
+            : "";
+          const detailTag = it.processor_label ? `<span class="muted" style="font-family:var(--sans);font-size:11px;">${escapeHtml(it.processor_label)}</span>` : "";
+          const durTag = dur ? `<span class="muted" style="font-size:11px;">${dur}</span>` : "";
+          const actionBtn = canPreview
+            ? `<button class="btn btn-secondary btn-sm" data-batch-action="preview" data-item-id="${it.id}">Ver .md</button>`
+            : it.status === "error"
+            ? `<button class="btn btn-secondary btn-sm" data-batch-action="retry" data-item-id="${it.id}">Reintentar</button>`
+            : "";
+
+          const tierPill =
+            it.status !== "skipped" && it.status !== "copied_md"
+              ? formatTierBadge(it.model_tier, it.routing_reason)
+              : "";
+          rowsHtml.push(`
+            <div class="tree-node ${clickCls} ${selected} ${procCls}" data-tree-item-id="${it.id}">
+              <div class="tree-node-left">
+                <span class="tree-prefix">${escapeHtml(prefix + branch)}</span>
+                <span>${statusTreeIcon(it.status)}</span>
+                <span class="tree-file-name">${escapeHtml(it.original_filename)}</span>
+                ${arrowHtml}
+              </div>
+              <div class="tree-node-right">
+                <span class="cat-pill cat-${it.file_category}">${escapeHtml(formatCatEs(it.file_category))}</span>
+                ${tierPill}
+                ${detailTag}
+                ${durTag}
+                <span class="status-badge st-${it.status}">${escapeHtml(formatStatusEs(it.status))}</span>
+                ${actionBtn}
+              </div>
+            </div>
+          `);
+          if (it.status === "skipped") {
+            rowsHtml.push(
+              `<div class="tree-reason">${escapeHtml(it.skip_reason || "Formato no compatible para conversión a Markdown.")}</div>`
+            );
+          } else if (it.status === "error" && it.error_message) {
+            rowsHtml.push(
+              `<div class="tree-reason is-error">Error: ${escapeHtml(it.error_message)}</div>`
+            );
+          }
+        }
+      });
+    };
+
+    renderNode(root, "");
+    container.innerHTML = rowsHtml.join("");
+  }
+
+  function renderBatchUnprocessedTab() {
+    const container = $("batchUnprocessedTabPanel");
+    if (!container || !state.activeBatch) return;
+    const unproc = getUnprocessedItems(state.activeBatch, state.batchItems);
+    if (!unproc.length) {
+      container.innerHTML = `<div class="empty-hint">✓ No hay archivos sin procesar en esta carpeta.</div>`;
+      return;
+    }
+    container.innerHTML = unproc
+      .map(({ item, kind, reason }) => {
+        const badgeCls = kind === "error" ? "st-error" : "st-skipped";
+        const badgeTxt = kind === "error" ? "Error" : kind === "cancelled" ? "Cancelado" : "Omitido";
+        const retryBtn =
+          kind === "error"
+            ? `<button class="btn btn-secondary btn-sm" data-batch-action="retry" data-item-id="${item.id}">Reintentar</button>`
+            : "";
+        return `
+          <div class="batch-item-row" data-item-id="${item.id}">
+            <div class="batch-order-num">#${item.order_index}</div>
+            <div class="batch-item-main">
+              <div class="batch-item-paths">${escapeHtml(item.relative_path)}</div>
+              <div class="batch-item-sub">
+                <span class="cat-pill cat-${item.file_category}">${escapeHtml(formatCatEs(item.file_category))}</span>
+                <span style="color:${kind === "error" ? "#fca5a5" : "#fde68a"};">${escapeHtml(reason)}</span>
+              </div>
+            </div>
+            <div class="batch-item-actions">
+              <span class="status-badge ${badgeCls}">${badgeTxt}</span>
+              ${retryBtn}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
   }
 
   function renderBatchItems() {
@@ -814,7 +1331,11 @@
           ? `${escapeHtml(it.relative_path)}  →  <strong>${escapeHtml(it.output_relative_path)}</strong>`
           : escapeHtml(it.relative_path);
         const dur = it.duration_ms != null ? `${(it.duration_ms / 1000).toFixed(1)}s` : "";
-        const errHtml = it.error_message ? `<span style="color:#fca5a5;">${escapeHtml(it.error_message)}</span>` : "";
+        const errHtml = it.error_message
+          ? `<span style="color:#fca5a5;">${escapeHtml(it.error_message)}</span>`
+          : it.status === "skipped" && it.skip_reason
+          ? `<span style="color:#fde68a;">${escapeHtml(it.skip_reason)}</span>`
+          : "";
 
         return `
           <div class="batch-item-row ${selected}" data-item-id="${it.id}">
@@ -823,6 +1344,7 @@
               <div class="batch-item-paths">${pathDisplay}</div>
               <div class="batch-item-sub">
                 <span class="cat-pill cat-${it.file_category}">${escapeHtml(formatCatEs(it.file_category))}</span>
+                ${it.status !== "skipped" && it.status !== "copied_md" ? formatTierBadge(it.model_tier, it.routing_reason) : ""}
                 ${it.processor_label ? `<span>${escapeHtml(it.processor_label)}</span>` : ""}
                 ${it.char_count ? `<span>${it.char_count.toLocaleString()} chars</span>` : ""}
                 ${dur ? `<span>${dur}</span>` : ""}
@@ -853,10 +1375,14 @@
       state.batchPreviewMarkdown = content;
       $("batchPreviewTitle").textContent = `#${item.order_index} · ${item.original_filename}  →  ${item.output_filename}`;
       $("batchPreviewMeta").textContent = `${item.output_relative_path} · ${item.processor_label || formatStatusEs(item.status)} · ${content.length.toLocaleString()} caracteres`;
+      if ($("batchPreviewSourcePath")) {
+        $("batchPreviewSourcePath").textContent = item.source_path || item.relative_path;
+      }
       $("batchPreviewPath").textContent = item.output_path;
       $("batchPreviewDownloadBtn").href = apiUrlWithKey(`${mdUrl}?download=true`);
       $("batchPreviewDownloadBtn").setAttribute("download", item.output_filename);
       renderBatchPreviewContent();
+      renderBatchTree();
       $("batchPreviewCard").classList.remove("hidden");
       $("batchPreviewCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
@@ -1003,7 +1529,25 @@
         : job.execution_mode === "specialist_3ai"
         ? "Pipeline 3 IAs/página"
         : "Pool Paralelo IA";
-    $("jobMeta").textContent = `Estado: ${formatStatusEs(job.status)} · Motor: ${modeLabel} · ${job.dpi} DPI · Renderizadas: ${job.rendered_pages}/${job.total_pages} · Errores: ${job.failed_pages}`;
+    const tierMap = {
+      best_cnn: "Mejor CNN (Alto)",
+      medium: "Modelo Medio",
+      small: "Modelo Pequeño",
+    };
+    const tierTxt = tierMap[job.model_tier] || "";
+    const reasonTxt = job.routing_reason ? ` · ${job.routing_reason}` : "";
+    $("jobMeta").textContent = `Estado: ${formatStatusEs(job.status)} · Motor: ${modeLabel}${tierTxt ? ` · Perfil: ${tierTxt}` : ""} · ${job.dpi} DPI · Renderizadas: ${job.rendered_pages}/${job.total_pages} · Errores: ${job.failed_pages}${reasonTxt}`;
+
+    if ($("jobSourcePathText")) {
+      $("jobSourcePathText").textContent = job.source_path || job.original_filename;
+    }
+    if ($("jobOutputPathText")) {
+      $("jobOutputPathText").textContent = job.output_markdown_path || job.output_filename;
+    }
+    const isInternalUpload = String(job.source_path || "").includes(`${job.id}`);
+    if ($("openJobSourceFolderBtn")) {
+      $("openJobSourceFolderBtn").classList.toggle("hidden", isInternalUpload);
+    }
 
     const pct = job.total_pages > 0 ? Math.round((job.completed_pages / job.total_pages) * 100) : 0;
     $("progressFill").style.width = `${pct}%`;
@@ -1134,11 +1678,20 @@
   // ── Event Bindings ─────────────────────────────────────────────────────────
 
   function bindEvents() {
-    // Topbar Recent .md shortcut
+    // Topbar Recent .md shortcut & Clear Screen
     $("showRecentBtn").addEventListener("click", async () => {
       showWorkspace("recent");
       await loadRecentMarkdown();
     });
+    if ($("clearScreenBtn")) {
+      $("clearScreenBtn").addEventListener("click", clearOldConversionsScreen);
+    }
+    if ($("clearHistoryBtn")) {
+      $("clearHistoryBtn").addEventListener("click", clearOldConversionsScreen);
+    }
+    if ($("clearRecentBtn")) {
+      $("clearRecentBtn").addEventListener("click", clearOldConversionsScreen);
+    }
 
     // Input mode segmented switch (Folder vs Single File)
     document.querySelectorAll("[data-input-mode]").forEach((btn) => {
@@ -1181,8 +1734,10 @@
 
     // Live output folder preview (<carpeta> -> <carpeta>_md)
     const updateFolderPreview = () => {
-      const outPath = computeOutputFolderHint($("folderPathInput").value);
+      const srcVal = $("folderPathInput").value.trim();
+      const outPath = computeOutputFolderHint(srcVal);
       if (outPath) {
+        if ($("folderSourcePreview")) $("folderSourcePreview").textContent = srcVal;
         $("folderOutputPreview").textContent = outPath;
         $("folderOutputHint").classList.remove("hidden");
       } else {
@@ -1203,8 +1758,10 @@
         const res = await apiJson("/api/system/pick-folder", { method: "POST" });
         if (!res.cancelled && res.source_folder_path) {
           $("folderPathInput").value = res.source_folder_path;
+          if ($("folderSourcePreview")) $("folderSourcePreview").textContent = res.source_folder_path;
           $("folderOutputPreview").textContent = res.output_folder_path;
           $("folderOutputHint").classList.remove("hidden");
+          showToast(`Carpeta seleccionada desde: ${res.source_folder_path}`);
           await runFolderScan();
         }
       } catch (err) {
@@ -1232,15 +1789,32 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ source_folder_path: srcPath }),
         });
+        if ($("folderSourcePreview")) $("folderSourcePreview").textContent = scan.source_folder_path;
         $("folderOutputPreview").textContent = scan.output_folder_path;
         $("folderOutputHint").classList.remove("hidden");
         const catPills = Object.entries(scan.counts_by_category || {})
           .map(([cat, cnt]) => `<span class="cat-pill cat-${cat}">${escapeHtml(formatCatEs(cat))}: ${cnt}</span>`)
           .join("");
+        const skippedItems = (scan.items || []).filter((it) => it.action === "skip");
+        let skippedPreviewHtml = "";
+        if (skippedItems.length) {
+          const sample = skippedItems
+            .slice(0, 5)
+            .map((it) => `<li><code>${escapeHtml(it.relative_path)}</code> — ${escapeHtml(it.skip_reason || "No compatible")}</li>`)
+            .join("");
+          const extra = skippedItems.length > 5 ? `<li>… y ${skippedItems.length - 5} más</li>` : "";
+          skippedPreviewHtml = `
+            <div class="scan-unprocessed-preview">
+              <strong>No se procesarán (${skippedItems.length}):</strong>
+              <ul>${sample}${extra}</ul>
+            </div>
+          `;
+        }
         summary.innerHTML = `
           <strong>${escapeHtml(scan.folder_name)}</strong>: ${scan.total_files} archivo(s) encontrados
           (${scan.convertible_files} a convertir, ${scan.markdown_files} .md sin cambios, ${scan.skipped_files} omitidos).
           <div class="scan-pills">${catPills}</div>
+          ${skippedPreviewHtml}
         `;
         summary.classList.remove("hidden");
         return scan;
@@ -1329,15 +1903,65 @@
       }
     });
 
-    // Single file dropzone
+    // Single file local path picker + dropzone
     const dropzone = $("dropzone");
     const fileInput = $("fileInput");
+    const updateLocalFilePreview = (rawPath) => {
+      const trimmed = (rawPath || "").trim();
+      state.selectedLocalFilePath = trimmed;
+      if (trimmed) {
+        state.selectedFile = null;
+        if ($("fileSourcePreview")) $("fileSourcePreview").textContent = trimmed;
+        if ($("fileOutputPreview")) $("fileOutputPreview").textContent = computeLocalFileOutputHint(trimmed);
+        if ($("fileOriginHint")) $("fileOriginHint").classList.remove("hidden");
+        $("startJobBtn").disabled = false;
+      } else if (!state.selectedFile) {
+        if ($("fileOriginHint")) $("fileOriginHint").classList.add("hidden");
+        $("startJobBtn").disabled = true;
+      }
+      $("uploadError").classList.add("hidden");
+    };
+
+    if ($("filePathInput")) {
+      $("filePathInput").addEventListener("input", () => updateLocalFilePreview($("filePathInput").value));
+    }
+    if ($("pickFileBtn")) {
+      $("pickFileBtn").addEventListener("click", async () => {
+        const btn = $("pickFileBtn");
+        btn.disabled = true;
+        btn.textContent = "Abriendo…";
+        $("uploadError").classList.add("hidden");
+        try {
+          const res = await apiJson("/api/system/pick-file", { method: "POST" });
+          if (!res.cancelled && res.source_file_path) {
+            $("filePathInput").value = res.source_file_path;
+            updateLocalFilePreview(res.source_file_path);
+            if ($("fileOutputPreview") && res.output_file_path) {
+              $("fileOutputPreview").textContent = res.output_file_path;
+            }
+            showToast(`Archivo seleccionado desde: ${res.source_file_path}`);
+          }
+        } catch (err) {
+          $("uploadError").textContent = err.message;
+          $("uploadError").classList.remove("hidden");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Elegir…";
+        }
+      });
+    }
+
     const setFile = (file) => {
       state.selectedFile = file;
+      state.selectedLocalFilePath = "";
+      if ($("filePathInput")) $("filePathInput").value = "";
       $("uploadError").classList.add("hidden");
       if (file) {
         const mb = (file.size / (1024 * 1024)).toFixed(2);
         $("dropzoneLabel").innerHTML = `<strong>${escapeHtml(file.name)}</strong><br /><span>${mb} MB · Listo para procesar</span>`;
+        if ($("fileSourcePreview")) $("fileSourcePreview").textContent = `${file.name} (seleccionado desde el navegador)`;
+        if ($("fileOutputPreview")) $("fileOutputPreview").textContent = "Carpeta interna de trabajo (podrás abrirla al terminar)";
+        if ($("fileOriginHint")) $("fileOriginHint").classList.remove("hidden");
         $("startJobBtn").disabled = false;
       }
     };
@@ -1357,20 +1981,33 @@
     });
 
     $("startJobBtn").addEventListener("click", async () => {
-      if (!state.selectedFile) return;
+      if (!state.selectedFile && !state.selectedLocalFilePath) return;
       const errBox = $("uploadError");
       errBox.classList.add("hidden");
       $("startJobBtn").disabled = true;
-      $("startJobBtn").textContent = "Subiendo e iniciando...";
+      $("startJobBtn").textContent = "Iniciando conversión...";
 
       try {
-        const fd = new FormData();
-        fd.append("file", state.selectedFile);
-        fd.append("processing_mode", $("processingModeSelect").value);
-        fd.append("execution_mode", $("executionMode").value);
-        fd.append("dpi", $("dpiSelect").value);
-
-        const job = await apiJson("/api/jobs", { method: "POST", body: fd });
+        let job;
+        if (state.selectedLocalFilePath) {
+          job = await apiJson("/api/jobs/local-path", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              source_file_path: state.selectedLocalFilePath,
+              processing_mode: $("processingModeSelect").value,
+              execution_mode: $("executionMode").value,
+              dpi: Number($("dpiSelect").value) || 160,
+            }),
+          });
+        } else {
+          const fd = new FormData();
+          fd.append("file", state.selectedFile);
+          fd.append("processing_mode", $("processingModeSelect").value);
+          fd.append("execution_mode", $("executionMode").value);
+          fd.append("dpi", $("dpiSelect").value);
+          job = await apiJson("/api/jobs", { method: "POST", body: fd });
+        }
         await loadJobs();
         await selectJob(job.id);
       } catch (err) {
@@ -1416,6 +2053,23 @@
       btn.textContent = "¡Copiado!";
       setTimeout(() => (btn.textContent = prev), 1300);
     });
+    if ($("quickLookOpenFolderBtn")) {
+      $("quickLookOpenFolderBtn").addEventListener("click", async () => {
+        const item = state.recentItems.find((r) => r.id === state.selectedRecentId);
+        if (!item) return;
+        try {
+          let res;
+          if (item.source_kind === "batch_item" && item.batch_id) {
+            res = await apiJson(`/api/folders/${item.batch_id}/items/${item.id}/open-folder`, { method: "POST" });
+          } else if (item.job_id) {
+            res = await apiJson(`/api/jobs/${item.job_id}/open-folder`, { method: "POST" });
+          }
+          if (res && res.path) showToast(`Carpeta abierta: ${res.path}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
     document.querySelectorAll("[data-qtab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("[data-qtab]").forEach((b) => b.classList.remove("active"));
@@ -1425,18 +2079,50 @@
       });
     });
 
-    // Batch Queue interactions
-    $("batchFilterInput").addEventListener("input", renderBatchItems);
+    // Batch Queue interactions (Tree, List, Unprocessed, Open Source/Output)
+    $("batchFilterInput").addEventListener("input", renderBatchViewPanels);
+    document.querySelectorAll("[data-bview]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-bview]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.batchViewMode = btn.dataset.bview;
+        renderBatchViewPanels();
+      });
+    });
+    if ($("copyTreeBtn")) {
+      $("copyTreeBtn").addEventListener("click", async () => {
+        const txt = buildAsciiTreeText();
+        await navigator.clipboard.writeText(txt);
+        showToast("Resumen en formato árbol (Tree) copiado al portapapeles.");
+      });
+    }
+    if ($("openSourceFolderBtn")) {
+      $("openSourceFolderBtn").addEventListener("click", async () => {
+        if (!state.activeBatchId) return;
+        try {
+          const res = await apiJson(`/api/folders/${state.activeBatchId}/open-source`, { method: "POST" });
+          showToast(`Carpeta origen abierta: ${res.path}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
     $("openOutputFolderBtn").addEventListener("click", async () => {
       if (!state.activeBatchId) return;
-      await apiJson(`/api/folders/${state.activeBatchId}/open-output`, { method: "POST" });
+      try {
+        const res = await apiJson(`/api/folders/${state.activeBatchId}/open-output`, { method: "POST" });
+        showToast(`Carpeta convertida abierta: ${res.path}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     });
     $("cancelBatchBtn").addEventListener("click", async () => {
       if (!state.activeBatchId) return;
       await apiJson(`/api/folders/${state.activeBatchId}/cancel`, { method: "POST" });
       await selectBatch(state.activeBatchId);
     });
-    $("batchItemsList").addEventListener("click", async (e) => {
+
+    const handleBatchActionClick = async (e) => {
       const btn = e.target.closest("button[data-batch-action]");
       if (btn) {
         const action = btn.dataset.batchAction;
@@ -1456,14 +2142,34 @@
         }
         return;
       }
-      const row = e.target.closest(".batch-item-row[data-item-id]");
+      const row = e.target.closest(".batch-item-row[data-item-id], .tree-node[data-tree-item-id]");
       if (row) {
-        const item = state.batchItems.find((x) => x.id === row.dataset.itemId);
+        const id = row.dataset.itemId || row.dataset.treeItemId;
+        const item = state.batchItems.find((x) => x.id === id);
         if (item && (item.status === "done" || item.status === "copied_md")) {
           await openBatchItemPreview(item.id);
         }
       }
-    });
+    };
+    $("batchItemsList").addEventListener("click", handleBatchActionClick);
+    if ($("batchTreeView")) $("batchTreeView").addEventListener("click", handleBatchActionClick);
+    if ($("batchUnprocessedList")) $("batchUnprocessedList").addEventListener("click", handleBatchActionClick);
+    if ($("batchUnprocessedTabPanel")) $("batchUnprocessedTabPanel").addEventListener("click", handleBatchActionClick);
+
+    if ($("batchPreviewOpenFolderBtn")) {
+      $("batchPreviewOpenFolderBtn").addEventListener("click", async () => {
+        if (!state.activeBatchId || !state.selectedBatchItemId) return;
+        try {
+          const res = await apiJson(
+            `/api/folders/${state.activeBatchId}/items/${state.selectedBatchItemId}/open-folder`,
+            { method: "POST" }
+          );
+          showToast(`Carpeta abierta: ${res.path}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
     $("closeBatchPreviewBtn").addEventListener("click", () => {
       $("batchPreviewCard").classList.add("hidden");
     });
@@ -1509,6 +2215,32 @@
         renderCompareView();
       }
     });
+    if ($("openJobFolderBtn")) {
+      $("openJobFolderBtn").addEventListener("click", async () => {
+        if (!state.activeJobId) return;
+        try {
+          const res = await apiJson(`/api/jobs/${state.activeJobId}/open-folder?target=output`, {
+            method: "POST",
+          });
+          showToast(`Carpeta abierta: ${res.path}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+    if ($("openJobSourceFolderBtn")) {
+      $("openJobSourceFolderBtn").addEventListener("click", async () => {
+        if (!state.activeJobId) return;
+        try {
+          const res = await apiJson(`/api/jobs/${state.activeJobId}/open-folder?target=source`, {
+            method: "POST",
+          });
+          showToast(`Carpeta origen abierta: ${res.path}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
     $("copyMdBtn").addEventListener("click", async () => {
       const md = buildOrderedMarkdown(false);
       await navigator.clipboard.writeText(md);

@@ -14,12 +14,12 @@ from pathlib import Path
 from backend.config import Settings
 from backend.ingestors.registry import get_ingestor_for_file
 from backend.local_engine import (
-    IMAGE_EXTENSIONS,
     MARKDOWN_EXTENSIONS,
-    PDF_EXTENSIONS,
+    VISUAL_PIPELINE_EXTENSIONS,
     classify_file,
     convert_file_locally,
 )
+from backend.pipeline.routing import analyze_file_routing
 from backend.models import (
     BatchItemStatus,
     BatchStatus,
@@ -87,6 +87,9 @@ class PlannedFolderFile:
     file_category: str
     action: str  # "convert", "copy_md", "skip"
     size_bytes: int
+    skip_reason: str | None = None
+    model_tier: str = "medium"
+    routing_reason: str = ""
 
 
 def plan_folder_scan(
@@ -160,14 +163,23 @@ def plan_folder_scan(
             counts_by_category[category] = counts_by_category.get(category, 0) + 1
             rel_posix = fp.relative_to(src_root).as_posix()
             size_bytes = fp.stat().st_size if fp.exists() else 0
+            decision = analyze_file_routing(fp, check_image_blur=True)
 
-            if category == "markdown":
+            if decision.should_skip:
+                action = "skip"
+                skipped_files += 1
+                out_filename = ""
+                out_rel = ""
+                out_path = out_root / rel_dir / fp.name
+                skip_reason = decision.skip_reason
+            elif category == "markdown":
                 action = "copy_md"
                 markdown_files += 1
                 out_filename = fp.name
                 out_rel = (rel_dir / out_filename).as_posix() if rel_dir != Path(".") else out_filename
                 out_path = out_root / rel_dir / out_filename
-            elif category in {"pdf", "image", "doc", "multimedia"}:
+                skip_reason = None
+            else:
                 action = "convert"
                 convertible_files += 1
                 base_stem = fp.stem or fp.name
@@ -183,12 +195,7 @@ def plan_folder_scan(
                 out_filename = candidate
                 out_rel = (rel_dir / out_filename).as_posix() if rel_dir != Path(".") else out_filename
                 out_path = out_root / rel_dir / out_filename
-            else:
-                action = "skip"
-                skipped_files += 1
-                out_filename = ""
-                out_rel = ""
-                out_path = out_root / rel_dir / fp.name
+                skip_reason = None
 
             planned.append(
                 PlannedFolderFile(
@@ -202,6 +209,9 @@ def plan_folder_scan(
                     file_category=category,
                     action=action,
                     size_bytes=size_bytes,
+                    skip_reason=skip_reason,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                 )
             )
             scan_items.append(
@@ -214,6 +224,9 @@ def plan_folder_scan(
                     file_category=category,
                     action=action,
                     size_bytes=size_bytes,
+                    skip_reason=skip_reason,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                 )
             )
 
@@ -302,6 +315,9 @@ class FolderBatchQueue:
                     output_filename=item.output_filename,
                     file_category=item.file_category,
                     status=initial_status,
+                    skip_reason=item.skip_reason,
+                    model_tier=item.model_tier,
+                    routing_reason=item.routing_reason,
                     created_at=now,
                     updated_at=now,
                 )
@@ -340,6 +356,9 @@ class FolderBatchQueue:
 
         task.add_done_callback(_cleanup)
         return task
+
+    def active_batch_ids(self) -> set[str]:
+        return {bid for bid, task in self._active_tasks.items() if not task.done()}
 
     async def wait_for_batch(self, batch_id: str) -> None:
         task = self._active_tasks.get(batch_id)
@@ -492,6 +511,38 @@ class FolderBatchQueue:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             linked_job_id: str | None = None
 
+            # Evaluate intelligent routing & visual quality gate (GIF, Video, very blurry images -> skip)
+            decision = await asyncio.to_thread(analyze_file_routing, source_path, check_image_blur=True)
+            if decision.should_skip:
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                skipped_item = await self.storage.update_batch_item(
+                    item.id,
+                    status=BatchItemStatus.SKIPPED,
+                    skip_reason=decision.skip_reason or "Omitido por filtro de calidad/formato.",
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
+                    duration_ms=duration_ms,
+                    clear_error=True,
+                )
+                refreshed_batch = await self.storage.refresh_batch_counters(batch.id)
+                await self.events.publish(
+                    f"batch:{batch.id}",
+                    "item_completed",
+                    {
+                        "item": skipped_item.model_dump() if skipped_item else None,
+                        "batch": refreshed_batch.model_dump() if refreshed_batch else None,
+                    },
+                )
+                return
+
+            effective_dpi = (
+                max(batch.dpi, decision.recommended_dpi)
+                if decision.tier.value == "best_cnn"
+                else min(batch.dpi, decision.recommended_dpi)
+                if decision.tier.value == "small"
+                else batch.dpi
+            )
+
             # 1. Existing Markdown files are preserved UNCHANGED in exact structure & order
             if item.file_category == "markdown":
                 md_content = await asyncio.to_thread(self._copy_markdown_verbatim, source_path, output_path)
@@ -500,22 +551,29 @@ class FolderBatchQueue:
                     item.id,
                     status=BatchItemStatus.COPIED_MD,
                     processor_label="Markdown original (sin cambios)",
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                     markdown_preview=_make_preview_snippet(md_content),
                     char_count=len(md_content),
                     duration_ms=duration_ms,
                     clear_error=True,
                     completed=True,
                 )
-            # 2. PDF / Image in AI_POOL mode uses the multi-IA Vision pipeline with strict 1..N page ordering
+            # 2. All visual formats (PDF, Images, Office .doc/.docx/.ppt/.pptx/.xls/.xlsx/.odt/.odp/.ods,
+            #    eBooks, SVG) in AI_POOL mode go FIRST to PNG images -> THEN Vision AI -> Markdown
             elif (
                 batch.processing_mode == ProcessingMode.AI_POOL
-                and source_path.suffix.lower() in (PDF_EXTENSIONS | IMAGE_EXTENSIONS)
+                and source_path.suffix.lower() in VISUAL_PIPELINE_EXTENSIONS
             ):
                 md_content, linked_job_id, proc_label = await self._process_via_ai_pipeline(
                     batch=batch,
                     item=item,
                     source_path=source_path,
                     output_path=output_path,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
+                    dpi=effective_dpi,
+                    tier_label=decision.tier_label,
                 )
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 done_item = await self.storage.update_batch_item(
@@ -523,27 +581,37 @@ class FolderBatchQueue:
                     status=BatchItemStatus.DONE,
                     job_id=linked_job_id,
                     processor_label=proc_label,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                     markdown_preview=_make_preview_snippet(md_content),
                     char_count=len(md_content),
                     duration_ms=duration_ms,
                     clear_error=True,
                     completed=True,
                 )
-            # 3. Local PC processing (all PDFs, images, Office docs, HTML/CSV/TXT, multimedia)
+            # 3. Local PC processing (Images via Best CNN, PDFs/PPT via Medium, Word/Text via Small/Promoted)
             else:
                 md_content, proc_label = await asyncio.to_thread(
                     convert_file_locally,
                     source_path,
                     enable_ocr=batch.local_ocr_enabled,
                     include_ascii=batch.local_include_ascii,
-                    dpi=batch.dpi,
+                    dpi=effective_dpi,
+                    model_tier=decision.tier.value,
                 )
                 await asyncio.to_thread(write_text_atomic, output_path, md_content.rstrip() + "\n")
                 duration_ms = int((time.perf_counter() - started) * 1000)
+                full_label = (
+                    proc_label
+                    if decision.tier_label.lower() in proc_label.lower()
+                    else f"{decision.tier_label} · {proc_label}"
+                )
                 done_item = await self.storage.update_batch_item(
                     item.id,
                     status=BatchItemStatus.DONE,
-                    processor_label=proc_label,
+                    processor_label=full_label,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                     markdown_preview=_make_preview_snippet(md_content),
                     char_count=len(md_content),
                     duration_ms=duration_ms,
@@ -590,6 +658,10 @@ class FolderBatchQueue:
         item: FolderBatchItemRecord,
         source_path: Path,
         output_path: Path,
+        model_tier: str = "medium",
+        routing_reason: str = "",
+        dpi: int | None = None,
+        tier_label: str = "Modelo Medio",
     ) -> tuple[str, str, str]:
         ingestor = get_ingestor_for_file(source_path)
         total_pages = await asyncio.to_thread(ingestor.count_pages, source_path)
@@ -604,8 +676,10 @@ class FolderBatchQueue:
             source_type=ingestor.source_type,
             processing_mode=ProcessingMode.AI_POOL,
             execution_mode=batch.execution_mode,
-            dpi=batch.dpi,
+            dpi=dpi or batch.dpi,
             total_pages=total_pages,
+            model_tier=model_tier,
+            routing_reason=routing_reason,
         )
         self.engine.start_job(job.id)
         await self.engine.wait_for_job(job.id)
@@ -621,7 +695,7 @@ class FolderBatchQueue:
         assembled_path = Path(finished_job.output_markdown_path)
         md_content = assembled_path.read_text(encoding="utf-8", errors="replace") if assembled_path.exists() else ""
         await asyncio.to_thread(write_text_atomic, output_path, md_content)
-        proc_label = f"IA Pool ({batch.execution_mode.value})"
+        proc_label = f"{tier_label} · IA Pool ({batch.execution_mode.value}) · Imágenes→MD"
         return md_content, job.id, proc_label
 
     async def _emit_batch_event(self, batch_id: str, event_type: str) -> None:

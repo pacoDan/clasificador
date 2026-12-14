@@ -19,8 +19,11 @@ class PageAsset:
     has_vector_graphics: bool = False
     has_embedded_images: bool = False
     source_path: Path | None = None
+    rendered_pdf_path: Path | None = None
     precomputed_markdown: str | None = None
     precomputed_provider: str | None = None
+    local_markdown_override: str | None = None
+    local_provider_override: str | None = None
 
 
 class BaseIngestor(ABC):

@@ -174,6 +174,8 @@ class JobRecord(BaseModel):
     source_type: str = "pdf"
     processing_mode: ProcessingMode = ProcessingMode.AI_POOL
     execution_mode: ExecutionMode = ExecutionMode.POOL
+    model_tier: str = "medium"
+    routing_reason: str = ""
     dpi: int = 160
     total_pages: int = 0
     rendered_pages: int = 0
@@ -223,6 +225,9 @@ class FolderScanItem(BaseModel):
     file_category: str
     action: str  # "convert", "copy_md", "skip"
     size_bytes: int = 0
+    skip_reason: str | None = None
+    model_tier: str = "medium"
+    routing_reason: str = ""
 
 
 class FolderScanResponse(BaseModel):
@@ -266,6 +271,9 @@ class FolderBatchItemRecord(BaseModel):
     char_count: int = 0
     duration_ms: int | None = None
     error_message: str | None = None
+    skip_reason: str | None = None
+    model_tier: str = "medium"
+    routing_reason: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     completed_at: str | None = None
@@ -310,6 +318,7 @@ class RecentMarkdownItem(BaseModel):
     original_filename: str
     output_filename: str
     relative_path: str
+    source_path: str = ""
     output_relative_path: str
     output_path: str
     file_category: str
@@ -319,6 +328,24 @@ class RecentMarkdownItem(BaseModel):
     char_count: int = 0
     duration_ms: int | None = None
     completed_at: str
+
+
+class LocalFileJobCreateRequest(BaseModel):
+    source_file_path: str = Field(..., min_length=1)
+    processing_mode: ProcessingMode = ProcessingMode.LOCAL
+    execution_mode: ExecutionMode = ExecutionMode.POOL
+    dpi: int = Field(default=160, ge=96, le=300)
+
+
+class ClearConversionsRequest(BaseModel):
+    scope: str = Field(default="all")  # "all" | "batches" | "jobs"
+
+
+class ClearConversionsResponse(BaseModel):
+    cleared_batches: int = 0
+    cleared_jobs: int = 0
+    kept_active_batches: int = 0
+    kept_active_jobs: int = 0
 
 
 class ClientApiKeyCreate(BaseModel):

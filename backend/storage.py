@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import uuid
 from pathlib import Path
 
@@ -107,6 +108,8 @@ class Storage:
                 source_type TEXT NOT NULL DEFAULT 'pdf',
                 processing_mode TEXT NOT NULL DEFAULT 'ai_pool',
                 execution_mode TEXT NOT NULL DEFAULT 'pool',
+                model_tier TEXT NOT NULL DEFAULT 'medium',
+                routing_reason TEXT NOT NULL DEFAULT '',
                 dpi INTEGER NOT NULL DEFAULT 160,
                 total_pages INTEGER NOT NULL DEFAULT 0,
                 rendered_pages INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +197,9 @@ class Storage:
                 char_count INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER,
                 error_message TEXT,
+                skip_reason TEXT,
+                model_tier TEXT NOT NULL DEFAULT 'medium',
+                routing_reason TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 completed_at TEXT,
@@ -213,6 +219,28 @@ class Storage:
         if "processing_mode" not in cols:
             await self.conn.execute(
                 "ALTER TABLE jobs ADD COLUMN processing_mode TEXT NOT NULL DEFAULT 'ai_pool'"
+            )
+        if "model_tier" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE jobs ADD COLUMN model_tier TEXT NOT NULL DEFAULT 'medium'"
+            )
+        if "routing_reason" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE jobs ADD COLUMN routing_reason TEXT NOT NULL DEFAULT ''"
+            )
+        cursor_bi = await self.conn.execute("PRAGMA table_info(folder_batch_items)")
+        bi_cols = {row["name"] for row in await cursor_bi.fetchall()}
+        if "skip_reason" not in bi_cols:
+            await self.conn.execute(
+                "ALTER TABLE folder_batch_items ADD COLUMN skip_reason TEXT"
+            )
+        if "model_tier" not in bi_cols:
+            await self.conn.execute(
+                "ALTER TABLE folder_batch_items ADD COLUMN model_tier TEXT NOT NULL DEFAULT 'medium'"
+            )
+        if "routing_reason" not in bi_cols:
+            await self.conn.execute(
+                "ALTER TABLE folder_batch_items ADD COLUMN routing_reason TEXT NOT NULL DEFAULT ''"
             )
         await self.conn.commit()
 
@@ -519,10 +547,17 @@ class Storage:
         dpi: int,
         total_pages: int,
         processing_mode: ProcessingMode = ProcessingMode.AI_POOL,
+        output_markdown_path: Path | None = None,
+        model_tier: str = "medium",
+        routing_reason: str = "",
     ) -> JobRecord:
         stem = Path(original_filename).stem or "documento"
-        output_filename = f"{stem}.md"
-        output_md_path = self.job_dir(job_id) / output_filename
+        if output_markdown_path is not None:
+            output_md_path = output_markdown_path
+            output_filename = output_md_path.name
+        else:
+            output_filename = f"{stem}.md"
+            output_md_path = self.job_dir(job_id) / output_filename
         now = utc_now_iso()
 
         job = JobRecord(
@@ -534,6 +569,8 @@ class Storage:
             source_type=source_type,
             processing_mode=processing_mode,
             execution_mode=execution_mode,
+            model_tier=model_tier,
+            routing_reason=routing_reason,
             dpi=dpi,
             total_pages=total_pages,
             status=JobStatus.QUEUED,
@@ -545,10 +582,10 @@ class Storage:
             """
             INSERT INTO jobs (
                 id, original_filename, output_filename, source_path, output_markdown_path,
-                source_type, processing_mode, execution_mode, dpi, total_pages, rendered_pages,
+                source_type, processing_mode, execution_mode, model_tier, routing_reason, dpi, total_pages, rendered_pages,
                 completed_pages, failed_pages, status, error_message,
                 created_at, updated_at, finished_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?, ?, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?, ?, NULL)
             """,
             (
                 job.id,
@@ -559,6 +596,8 @@ class Storage:
                 job.source_type,
                 job.processing_mode.value,
                 job.execution_mode.value,
+                job.model_tier,
+                job.routing_reason,
                 job.dpi,
                 job.total_pages,
                 job.status.value,
@@ -723,7 +762,8 @@ class Storage:
         return await self.get_page(job_id, page_number)
 
     def _row_to_job(self, row: aiosqlite.Row) -> JobRecord:
-        raw_pm = row["processing_mode"] if "processing_mode" in row.keys() else "ai_pool"
+        keys = row.keys()
+        raw_pm = row["processing_mode"] if "processing_mode" in keys else "ai_pool"
         return JobRecord(
             id=row["id"],
             original_filename=row["original_filename"],
@@ -733,6 +773,8 @@ class Storage:
             source_type=row["source_type"],
             processing_mode=ProcessingMode(raw_pm or "ai_pool"),
             execution_mode=ExecutionMode(row["execution_mode"]),
+            model_tier=row["model_tier"] if "model_tier" in keys and row["model_tier"] else "medium",
+            routing_reason=row["routing_reason"] if "routing_reason" in keys and row["routing_reason"] else "",
             dpi=row["dpi"],
             total_pages=row["total_pages"],
             rendered_pages=row["rendered_pages"],
@@ -969,8 +1011,9 @@ class Storage:
                     id, batch_id, order_index, relative_path, source_path,
                     output_relative_path, output_path, original_filename, output_filename,
                     file_category, status, job_id, processor_label, markdown_preview,
-                    char_count, duration_ms, error_message, created_at, updated_at, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    char_count, duration_ms, error_message, skip_reason, model_tier, routing_reason,
+                    created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -991,6 +1034,9 @@ class Storage:
                         it.char_count,
                         it.duration_ms,
                         it.error_message,
+                        it.skip_reason,
+                        it.model_tier,
+                        it.routing_reason,
                         it.created_at,
                         it.updated_at,
                         it.completed_at,
@@ -1070,6 +1116,9 @@ class Storage:
         char_count: int | None = None,
         duration_ms: int | None = None,
         error_message: str | None = None,
+        skip_reason: str | None = None,
+        model_tier: str | None = None,
+        routing_reason: str | None = None,
         clear_error: bool = False,
         completed: bool = False,
     ) -> FolderBatchItemRecord | None:
@@ -1095,6 +1144,15 @@ class Storage:
         if duration_ms is not None:
             fields.append("duration_ms = ?")
             values.append(duration_ms)
+        if skip_reason is not None:
+            fields.append("skip_reason = ?")
+            values.append(skip_reason)
+        if model_tier is not None:
+            fields.append("model_tier = ?")
+            values.append(model_tier)
+        if routing_reason is not None:
+            fields.append("routing_reason = ?")
+            values.append(routing_reason)
         if clear_error:
             fields.append("error_message = NULL")
         elif error_message is not None:
@@ -1168,6 +1226,10 @@ class Storage:
         )
 
     def _row_to_batch_item(self, row: aiosqlite.Row) -> FolderBatchItemRecord:
+        keys = row.keys()
+        skip_reason = row["skip_reason"] if "skip_reason" in keys else None
+        model_tier = row["model_tier"] if "model_tier" in keys and row["model_tier"] else "medium"
+        routing_reason = row["routing_reason"] if "routing_reason" in keys and row["routing_reason"] else ""
         return FolderBatchItemRecord(
             id=row["id"],
             batch_id=row["batch_id"],
@@ -1186,10 +1248,104 @@ class Storage:
             char_count=row["char_count"],
             duration_ms=row["duration_ms"],
             error_message=row["error_message"],
+            skip_reason=skip_reason,
+            model_tier=model_tier,
+            routing_reason=routing_reason,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             completed_at=row["completed_at"],
         )
+
+    # ── Cleanup / Clear Old Conversions (never deletes user disk _md outputs) ─
+
+    def _safe_remove_internal_dir(self, target_dir: Path, allowed_parent: Path) -> None:
+        try:
+            resolved_parent = allowed_parent.resolve()
+            resolved_target = target_dir.resolve()
+            if resolved_target.parent == resolved_parent and resolved_target.exists():
+                shutil.rmtree(resolved_target, ignore_errors=True)
+        except Exception:
+            pass
+
+    async def delete_job(self, job_id: str) -> bool:
+        cursor = await self.conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        await self.conn.commit()
+        if cursor.rowcount > 0:
+            self._safe_remove_internal_dir(self.job_dir(job_id), self.jobs_dir)
+            return True
+        return False
+
+    async def delete_folder_batch(self, batch_id: str) -> bool:
+        batch = await self.get_folder_batch(batch_id)
+        if batch is None:
+            return False
+        # Also remove linked internal job rows created for AI pipeline items in this batch
+        cursor_links = await self.conn.execute(
+            "SELECT job_id FROM folder_batch_items WHERE batch_id = ? AND job_id IS NOT NULL",
+            (batch_id,),
+        )
+        linked_job_ids = [row["job_id"] for row in await cursor_links.fetchall() if row["job_id"]]
+        await self.conn.execute("DELETE FROM folder_batches WHERE id = ?", (batch_id,))
+        for jid in linked_job_ids:
+            await self.conn.execute("DELETE FROM jobs WHERE id = ?", (jid,))
+        await self.conn.commit()
+
+        for jid in linked_job_ids:
+            self._safe_remove_internal_dir(self.job_dir(jid), self.jobs_dir)
+        # Only remove internal staging folder under data/batches (never user's real local disk output!)
+        if not batch.is_local_disk_output:
+            try:
+                out_parent = Path(batch.output_folder_path).resolve().parent
+                self._safe_remove_internal_dir(out_parent, self.batches_dir)
+            except Exception:
+                pass
+        return True
+
+    async def clear_conversions(
+        self,
+        *,
+        scope: str = "all",
+        active_batch_ids: set[str] | None = None,
+        active_job_ids: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Clear finished/old conversions from SQLite and internal cache.
+
+        Preserves currently running batches/jobs and NEVER deletes user output folders on disk.
+        """
+        active_batches = set(active_batch_ids or ())
+        active_jobs = set(active_job_ids or ())
+        cleared_batches = 0
+        cleared_jobs = 0
+        kept_active_batches = 0
+        kept_active_jobs = 0
+
+        if scope in {"all", "batches"}:
+            cursor = await self.conn.execute("SELECT id, status FROM folder_batches")
+            for row in await cursor.fetchall():
+                bid = row["id"]
+                if bid in active_batches or row["status"] in {BatchStatus.QUEUED.value, BatchStatus.RUNNING.value}:
+                    if bid in active_batches:
+                        kept_active_batches += 1
+                        continue
+                if await self.delete_folder_batch(bid):
+                    cleared_batches += 1
+
+        if scope in {"all", "jobs"}:
+            cursor = await self.conn.execute("SELECT id, status FROM jobs")
+            for row in await cursor.fetchall():
+                jid = row["id"]
+                if jid in active_jobs:
+                    kept_active_jobs += 1
+                    continue
+                if await self.delete_job(jid):
+                    cleared_jobs += 1
+
+        return {
+            "cleared_batches": cleared_batches,
+            "cleared_jobs": cleared_jobs,
+            "kept_active_batches": kept_active_batches,
+            "kept_active_jobs": kept_active_jobs,
+        }
 
     # ── Recent Converted Markdown Feed (Quick-Look Review) ────────────────────
 
@@ -1220,6 +1376,7 @@ class Storage:
                     original_filename=row["original_filename"],
                     output_filename=row["output_filename"],
                     relative_path=row["relative_path"],
+                    source_path=row["source_path"],
                     output_relative_path=row["output_relative_path"],
                     output_path=row["output_path"],
                     file_category=row["file_category"],
@@ -1271,6 +1428,7 @@ class Storage:
                     original_filename=row["original_filename"],
                     output_filename=row["output_filename"],
                     relative_path=row["original_filename"],
+                    source_path=row["source_path"],
                     output_relative_path=row["output_filename"],
                     output_path=row["output_markdown_path"],
                     file_category=row["source_type"],

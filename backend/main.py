@@ -32,11 +32,13 @@ from backend.commands import (
     UpdateProviderCommand,
 )
 from backend.config import Settings
-from backend.local_engine import IMAGE_EXTENSIONS, PDF_EXTENSIONS, detect_local_capabilities
+from backend.local_engine import VISUAL_PIPELINE_EXTENSIONS, detect_local_capabilities
 from backend.models import (
     AIProviderCreate,
     AIProviderPublic,
     AIProviderUpdate,
+    ClearConversionsRequest,
+    ClearConversionsResponse,
     ClientApiKeyCreate,
     ClientApiKeyCreated,
     ClientApiKeyPublic,
@@ -49,6 +51,7 @@ from backend.models import (
     FolderScanResponse,
     JobDetail,
     JobRecord,
+    LocalFileJobCreateRequest,
     ProcessingConfig,
     ProcessingConfigUpdate,
     ProcessingMode,
@@ -62,6 +65,7 @@ from backend.pipeline.folder_queue import (
     compute_default_output_folder,
     plan_folder_scan,
 )
+from backend.pipeline.routing import analyze_file_routing
 from backend.storage import Storage, sanitize_filename
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -93,6 +97,60 @@ def _pick_folder_dialog() -> str:
         return selected or ""
     except Exception:
         return ""
+
+
+def _pick_file_dialog() -> str:
+    """Open native OS file picker on the local PC and return chosen file path (or empty string)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title="Seleccionar archivo para convertir a Markdown (.md)",
+            filetypes=[
+                ("Todos los documentos y multimedia", "*.*"),
+                ("PDF y eBooks", "*.pdf *.epub *.xps *.oxps"),
+                ("Office (Word, PowerPoint, Excel)", "*.doc *.docx *.ppt *.pptx *.xls *.xlsx *.xlsm *.xlsb *.odt *.odp *.ods *.rtf"),
+                ("Imágenes", "*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.gif *.svg"),
+                ("Audio y Video", "*.mp4 *.mkv *.avi *.mov *.webm *.mp3 *.wav *.m4a *.flac *.ogg"),
+            ],
+        )
+        root.destroy()
+        return selected or ""
+    except Exception:
+        return ""
+
+
+def _compute_local_file_output_md(source_file: Path) -> Path:
+    resolved = source_file.resolve()
+    if resolved.suffix.lower() in {".md", ".markdown"}:
+        return resolved.with_name(f"{resolved.stem}_copia.md")
+    return resolved.with_name(f"{resolved.stem}.md")
+
+
+def _open_path_in_os(target: Path, *, select_file: bool = False) -> Path:
+    """Open a directory (or select a file inside its parent folder) in the OS file explorer."""
+    resolved = target.resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"La ruta no existe en disco: {resolved}")
+    folder = resolved if resolved.is_dir() else resolved.parent
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        if select_file and resolved.is_file():
+            subprocess.Popen(["explorer", "/select,", str(resolved)])
+        else:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+    elif sys_name == "darwin":
+        if select_file and resolved.is_file():
+            subprocess.Popen(["open", "-R", str(resolved)])
+        else:
+            subprocess.Popen(["open", str(folder)])
+    else:
+        subprocess.Popen(["xdg-open", str(folder)])
+    return folder
 
 
 def _safe_relative_subpath(raw_rel: str, fallback_name: str) -> Path:
@@ -238,15 +296,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "providers": "/api/providers",
                 "client_keys": "/api/client-keys",
                 "jobs": "/api/jobs",
+                "jobs_local_path": "/api/jobs/local-path",
                 "job_sse": "/api/jobs/{job_id}/events",
                 "job_markdown": "/api/jobs/{job_id}/markdown",
+                "job_open_folder": "/api/jobs/{job_id}/open-folder",
                 "folders_scan": "/api/folders/scan",
                 "folders_process": "/api/folders/process",
                 "folders_upload": "/api/folders/upload",
                 "folders": "/api/folders",
+                "folders_open_source": "/api/folders/{batch_id}/open-source",
+                "folders_open_output": "/api/folders/{batch_id}/open-output",
+                "conversions_clear": "/api/conversions/clear",
                 "recent_markdown": "/api/recent-markdown",
                 "recent_sse": "/api/events/recent",
                 "pick_folder": "/api/system/pick-folder",
+                "pick_file": "/api/system/pick-file",
                 "openapi_docs": "/docs",
             },
         }
@@ -279,6 +343,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "folder_name": src.name,
             "source_folder_path": str(src),
             "output_folder_path": str(out),
+        }
+
+    @app.post("/api/system/pick-file", dependencies=auth_dep)
+    async def pick_local_file() -> dict[str, object]:
+        selected = await asyncio.to_thread(_pick_file_dialog)
+        if not selected:
+            return {
+                "cancelled": True,
+                "filename": "",
+                "source_file_path": "",
+                "source_folder_path": "",
+                "output_file_path": "",
+            }
+        src = Path(selected).resolve()
+        out = _compute_local_file_output_md(src)
+        return {
+            "cancelled": False,
+            "filename": src.name,
+            "source_file_path": str(src),
+            "source_folder_path": str(src.parent),
+            "output_file_path": str(out),
         }
 
     # ── External Client API Keys (for future alternative views / apps) ─────────
@@ -487,11 +572,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             get_ingestor_for_file(source_path)
         except ValueError as exc:
+            decision_pre = await asyncio.to_thread(analyze_file_routing, source_path, check_image_blur=False)
+            if decision_pre.should_skip and decision_pre.skip_reason:
+                raise HTTPException(status_code=400, detail=decision_pre.skip_reason) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         needs_ai_pool = (
             processing_mode == ProcessingMode.AI_POOL
-            and source_path.suffix.lower() in (PDF_EXTENSIONS | IMAGE_EXTENSIONS)
+            and source_path.suffix.lower() in VISUAL_PIPELINE_EXTENSIONS
         )
         if needs_ai_pool and rt.pool.enabled_count() == 0:
             raise HTTPException(
@@ -504,6 +592,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 out_file.write(chunk)
         await file.close()
 
+        decision = await asyncio.to_thread(analyze_file_routing, source_path, check_image_blur=True)
+        if decision.should_skip:
+            source_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail=decision.skip_reason or f"El archivo '{original_name}' no se procesa a Markdown.",
+            )
+
+        effective_dpi = (
+            max(safe_dpi, decision.recommended_dpi)
+            if decision.tier.value == "best_cnn"
+            else min(safe_dpi, decision.recommended_dpi)
+            if decision.tier.value == "small"
+            else safe_dpi
+        )
+
         try:
             return await rt.bus.dispatch(
                 StartDocumentJobCommand(
@@ -514,13 +618,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     source_path=source_path,
                     execution_mode=execution_mode,
                     processing_mode=processing_mode,
-                    dpi=safe_dpi,
+                    dpi=effective_dpi,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
                 )
             )
         except Exception as exc:
             raise HTTPException(
                 status_code=400,
                 detail=f"No se pudo procesar el documento '{original_name}': {exc}",
+            ) from exc
+
+    @app.post("/api/jobs/local-path", response_model=JobRecord, status_code=201, dependencies=auth_dep)
+    async def create_job_from_local_path(
+        payload: LocalFileJobCreateRequest, request: Request
+    ) -> JobRecord:
+        rt = _runtime(request)
+        src = Path(payload.source_file_path.strip()).resolve()
+        if not src.exists() or not src.is_file():
+            raise HTTPException(status_code=400, detail=f"El archivo '{payload.source_file_path}' no existe en disco.")
+
+        try:
+            get_ingestor_for_file(src)
+        except ValueError as exc:
+            # Give specific skip message for GIF / Video before generic unsupported error
+            decision_pre = await asyncio.to_thread(analyze_file_routing, src, check_image_blur=False)
+            if decision_pre.should_skip and decision_pre.skip_reason:
+                raise HTTPException(status_code=400, detail=decision_pre.skip_reason) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        decision = await asyncio.to_thread(analyze_file_routing, src, check_image_blur=True)
+        if decision.should_skip:
+            raise HTTPException(
+                status_code=400,
+                detail=decision.skip_reason or f"El archivo '{src.name}' no se procesa a Markdown.",
+            )
+
+        needs_ai_pool = (
+            payload.processing_mode == ProcessingMode.AI_POOL
+            and src.suffix.lower() in VISUAL_PIPELINE_EXTENSIONS
+        )
+        if needs_ai_pool and rt.pool.enabled_count() == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay proveedores de IA activos. Cambia a Procesamiento Local (PC) o habilita al menos una API key.",
+            )
+
+        safe_dpi = max(96, min(300, payload.dpi))
+        effective_dpi = (
+            max(safe_dpi, decision.recommended_dpi)
+            if decision.tier.value == "best_cnn"
+            else min(safe_dpi, decision.recommended_dpi)
+            if decision.tier.value == "small"
+            else safe_dpi
+        )
+
+        job_id = uuid.uuid4().hex[:12]
+        out_md_path = _compute_local_file_output_md(src)
+        try:
+            return await rt.bus.dispatch(
+                StartDocumentJobCommand(
+                    storage=rt.storage,
+                    engine=rt.engine,
+                    job_id=job_id,
+                    original_filename=src.name,
+                    source_path=src,
+                    execution_mode=payload.execution_mode,
+                    processing_mode=payload.processing_mode,
+                    dpi=effective_dpi,
+                    output_markdown_path=out_md_path,
+                    model_tier=decision.tier.value,
+                    routing_reason=decision.routing_reason,
+                )
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No se pudo procesar el archivo '{src.name}': {exc}",
             ) from exc
 
     @app.get("/api/jobs/{job_id}", response_model=JobDetail, dependencies=auth_dep)
@@ -636,6 +810,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CancelJobCommand(engine=rt.engine, job_id=job_id)
         )
         return {"cancelled": cancelled}
+
+    @app.post("/api/jobs/{job_id}/open-folder", dependencies=auth_dep)
+    async def open_job_folder(
+        job_id: str,
+        request: Request,
+        target: str = Query(default="output"),
+    ) -> dict[str, object]:
+        rt = _runtime(request)
+        job = await rt.storage.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Trabajo no encontrado")
+        raw_path = job.source_path if target == "source" else job.output_markdown_path
+        target_path = Path(raw_path)
+        if not target_path.exists():
+            # Fallback to parent folder if file was not written yet
+            if target_path.parent.exists():
+                target_path = target_path.parent
+            else:
+                raise HTTPException(status_code=404, detail="La carpeta del documento no existe en disco")
+        try:
+            opened_folder = _open_path_in_os(target_path, select_file=target_path.is_file())
+            return {"opened": True, "path": str(opened_folder), "file_path": str(target_path)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo abrir la carpeta: {exc}") from exc
+
+    @app.delete("/api/jobs/{job_id}", dependencies=auth_dep)
+    async def delete_job_endpoint(job_id: str, request: Request) -> dict[str, bool]:
+        rt = _runtime(request)
+        if job_id in rt.engine.active_job_ids():
+            raise HTTPException(status_code=409, detail="El trabajo está en curso. Cancélalo primero.")
+        deleted = await rt.storage.delete_job(job_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Trabajo no encontrado")
+        await rt.events.publish("recent", "conversions_cleared", {"job_id": job_id})
+        return {"deleted": True}
 
     # ── Folder Batch Scanner & Ordered Message Queue (<carpeta> -> <carpeta>_md) ──
 
@@ -854,16 +1063,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not out_folder.exists():
             raise HTTPException(status_code=404, detail="La carpeta de salida no existe en disco")
         try:
-            sys_name = platform.system().lower()
-            if sys_name == "windows":
-                os.startfile(str(out_folder))  # type: ignore[attr-defined]
-            elif sys_name == "darwin":
-                subprocess.Popen(["open", str(out_folder)])
-            else:
-                subprocess.Popen(["xdg-open", str(out_folder)])
-            return {"opened": True, "path": str(out_folder)}
+            opened = _open_path_in_os(out_folder, select_file=False)
+            return {"opened": True, "path": str(opened)}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"No se pudo abrir la carpeta: {exc}") from exc
+
+    @app.post("/api/folders/{batch_id}/open-source", dependencies=auth_dep)
+    async def open_folder_batch_source(batch_id: str, request: Request) -> dict[str, object]:
+        rt = _runtime(request)
+        batch = await rt.storage.get_folder_batch(batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="Lote de carpeta no encontrado")
+        src_folder = Path(batch.source_folder_path)
+        if not src_folder.exists():
+            raise HTTPException(status_code=404, detail="La carpeta de origen no existe en disco")
+        try:
+            opened = _open_path_in_os(src_folder, select_file=False)
+            return {"opened": True, "path": str(opened)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo abrir la carpeta de origen: {exc}") from exc
+
+    @app.post("/api/folders/{batch_id}/items/{item_id}/open-folder", dependencies=auth_dep)
+    async def open_folder_item_location(
+        batch_id: str,
+        item_id: str,
+        request: Request,
+        target: str = Query(default="output"),
+    ) -> dict[str, object]:
+        rt = _runtime(request)
+        item = await rt.storage.get_batch_item(item_id)
+        if item is None or item.batch_id != batch_id:
+            raise HTTPException(status_code=404, detail="Archivo no encontrado en el lote")
+        raw_path = item.source_path if target == "source" else item.output_path
+        target_path = Path(raw_path)
+        if not target_path.exists():
+            if target_path.parent.exists():
+                target_path = target_path.parent
+            else:
+                raise HTTPException(status_code=404, detail="La ruta del archivo no existe en disco")
+        try:
+            opened = _open_path_in_os(target_path, select_file=target_path.is_file())
+            return {"opened": True, "path": str(opened), "file_path": str(target_path)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"No se pudo abrir la carpeta: {exc}") from exc
+
+    @app.delete("/api/folders/{batch_id}", dependencies=auth_dep)
+    async def delete_folder_batch_endpoint(batch_id: str, request: Request) -> dict[str, bool]:
+        rt = _runtime(request)
+        if batch_id in rt.folder_queue.active_batch_ids():
+            raise HTTPException(status_code=409, detail="El lote está en curso. Cancélalo primero.")
+        deleted = await rt.storage.delete_folder_batch(batch_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Lote de carpeta no encontrado")
+        await rt.events.publish("recent", "conversions_cleared", {"batch_id": batch_id})
+        return {"deleted": True}
+
+    # ── Clear Old Conversions (Pantalla limpia sin borrar _md del usuario) ────
+
+    @app.post("/api/conversions/clear", response_model=ClearConversionsResponse, dependencies=auth_dep)
+    async def clear_old_conversions(
+        request: Request,
+        payload: ClearConversionsRequest | None = None,
+    ) -> ClearConversionsResponse:
+        rt = _runtime(request)
+        scope = (payload.scope if payload else "all").strip().lower()
+        if scope not in {"all", "batches", "jobs"}:
+            scope = "all"
+        stats = await rt.storage.clear_conversions(
+            scope=scope,
+            active_batch_ids=rt.folder_queue.active_batch_ids(),
+            active_job_ids=rt.engine.active_job_ids(),
+        )
+        await rt.events.publish("recent", "conversions_cleared", stats)
+        return ClearConversionsResponse(**stats)
 
     # ── Recent Converted Markdown Feed (Quick-Look Review) ────────────────────
 

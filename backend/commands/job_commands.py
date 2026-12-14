@@ -24,6 +24,9 @@ class StartDocumentJobCommand(Command[JobRecord]):
     execution_mode: ExecutionMode
     dpi: int
     processing_mode: ProcessingMode = ProcessingMode.AI_POOL
+    output_markdown_path: Path | None = None
+    model_tier: str = "medium"
+    routing_reason: str = ""
     name: str = "start_document_job"
 
     async def execute(self) -> JobRecord:
@@ -41,6 +44,9 @@ class StartDocumentJobCommand(Command[JobRecord]):
             execution_mode=self.execution_mode,
             dpi=self.dpi,
             total_pages=total_pages,
+            output_markdown_path=self.output_markdown_path,
+            model_tier=self.model_tier,
+            routing_reason=self.routing_reason,
         )
         self.engine.start_job(job.id)
         return job

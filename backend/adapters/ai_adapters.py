@@ -502,6 +502,8 @@ class LocalProcessorAdapter(AIProviderAdapter):
     ) -> str:
         from backend.local_engine import (
             PDF_EXTENSIONS,
+            VECTOR_MEDIA_EXTENSIONS,
+            convert_file_locally,
             extract_image_local_markdown,
             extract_pdf_page_local_markdown,
         )
@@ -515,6 +517,8 @@ class LocalProcessorAdapter(AIProviderAdapter):
 
         if page_asset and page_asset.precomputed_markdown is not None:
             return page_asset.precomputed_markdown
+        if page_asset and page_asset.local_markdown_override is not None:
+            return page_asset.local_markdown_override
 
         if req.role_label == "diagrams":
             return "SIN_GRAFICOS"
@@ -524,12 +528,43 @@ class LocalProcessorAdapter(AIProviderAdapter):
         include_ascii = "no-ascii" not in model_flags
 
         source_path = page_asset.source_path if page_asset else None
+        rendered_pdf = page_asset.rendered_pdf_path if page_asset else None
         img_path = req.image_path or (page_asset.image_path if page_asset else None)
 
-        if source_path and source_path.suffix.lower() in PDF_EXTENSIONS and source_path.exists():
+        # For 1-page structured modern Office / SVG docs in LOCAL mode, preserve exact headings/tables
+        # while the page PNG image was already rendered first for visual inspection & OCR.
+        if (
+            source_path
+            and source_path.exists()
+            and source_path.suffix.lower()
+            in ({".docx", ".docm", ".dotx", ".pptx", ".pptm", ".ppsx", ".potx", ".xlsx", ".xlsm", ".xltx"} | VECTOR_MEDIA_EXTENSIONS)
+            and rendered_pdf
+            and rendered_pdf.exists()
+            and page_asset
+            and page_asset.page_number == 1
+        ):
+            import pymupdf
+
+            with pymupdf.open(rendered_pdf) as pdf_doc:
+                single_page = pdf_doc.page_count == 1
+            if single_page:
+                md_text, _label = await asyncio.to_thread(
+                    convert_file_locally,
+                    source_path,
+                    enable_ocr=enable_ocr,
+                    include_ascii=include_ascii,
+                )
+                return md_text
+
+        pdf_source = (
+            rendered_pdf
+            if rendered_pdf and rendered_pdf.exists()
+            else (source_path if source_path and source_path.suffix.lower() in PDF_EXTENSIONS and source_path.exists() else None)
+        )
+        if pdf_source is not None:
             md_text, _label = await asyncio.to_thread(
                 extract_pdf_page_local_markdown,
-                source_path,
+                pdf_source,
                 page_asset.page_number if page_asset else 1,
                 img_path,
                 enable_ocr=enable_ocr,
@@ -539,6 +574,8 @@ class LocalProcessorAdapter(AIProviderAdapter):
 
         if img_path and img_path.exists():
             title = source_path.stem if source_path else img_path.stem
+            if page_asset and source_path and source_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
+                title = f"{source_path.stem} — Frame {page_asset.page_number}"
             md_text, _label = await asyncio.to_thread(
                 extract_image_local_markdown,
                 img_path,

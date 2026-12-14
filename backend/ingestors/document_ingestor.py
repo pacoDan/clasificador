@@ -6,24 +6,24 @@ from pathlib import Path
 
 from backend.ingestors.base import BaseIngestor, PageAsset
 from backend.local_engine import (
-    DOC_EXTENSIONS,
+    AUDIO_EXTENSIONS,
     MARKDOWN_EXTENSIONS,
-    MULTIMEDIA_EXTENSIONS,
+    TEXT_DOC_EXTENSIONS,
     convert_file_locally,
 )
 
 
 class DirectDocumentIngestor(BaseIngestor):
-    """Ingestor for Office docs, HTML/CSV/TXT, Markdown passthrough, and multimedia files.
+    """Ingestor for text, CSV, HTML, JSON/code, Markdown passthrough, and audio metadata files.
 
-    Converts files locally via `backend.local_engine` and yields a single ordered PageAsset
-    with `precomputed_markdown`, so single-file jobs and folder batches support all document
-    and multimedia formats seamlessly.
+    Visual documents (PDF, Office .doc/.docx/.ppt/.pptx/.xls/.xlsx/.odt/.odp/.ods/.rtf,
+    eBooks, SVG) and videos are routed through VisualDocumentIngestor / VideoKeyframeIngestor
+    so they are converted FIRST to PNG images and THEN to Markdown.
     """
 
     source_type = "document"
     supported_extensions = tuple(
-        sorted(DOC_EXTENSIONS | MARKDOWN_EXTENSIONS | MULTIMEDIA_EXTENSIONS)
+        sorted(TEXT_DOC_EXTENSIONS | MARKDOWN_EXTENSIONS | AUDIO_EXTENSIONS)
     )
 
     def count_pages(self, source_path: Path) -> int:

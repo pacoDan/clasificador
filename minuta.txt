@@ -96,3 +96,100 @@ reu 3:
         • Detectó Gemini Key #1 (.env) con gemini-flash-latest.
         • POST /api/providers/{id}/test respondió ok: True ("OK").
         • Un job real en modo ai_pool procesó una imagen y generó el Markdown correctamente (status: completed, 0 errores).
+
+
+reu 4:
+    Se implementaron todas las mejoras solicitadas manteniendo intactas las demás vistas del proyecto:
+
+    1. Limpiar pantalla de viejas conversiones
+
+    • Backend (backend/storage.py, backend/main.py):
+        • Nuevos endpoints POST /api/conversions/clear, DELETE /api/folders/{batch_id} y DELETE /api/jobs/{job_id} con evento SSE
+        conversions_cleared.
+        • Limpia únicamente el historial y caché interna de conversiones finalizadas (mantiene cualquier conversión en curso y nunca borra
+        las carpetas _md ni archivos convertidos del usuario en disco).
+    • Frontend (frontend/index.html, frontend/app.js):
+        • Botón Limpiar pantalla en la barra superior, Limpiar viejas en Recientes y 🗑 en el historial lateral; restablece formularios,
+        vistas previas y listas con aviso de confirmación.
+
+
+    2. Rutas de origen/destino visibles y abrir carpeta desde cualquier vista
+
+    • Backend (backend/main.py, backend/models.py):
+        • Selector nativo de archivo local POST /api/system/pick-file y conversión por ruta real POST /api/jobs/local-path (guardando el .
+        md junto al archivo original).
+        • Nuevos endpoints para abrir en el Explorador de Windows (resaltando el archivo cuando aplica):
+            • POST /api/folders/{batch_id}/open-source (carpeta origen) y POST /api/folders/{batch_id}/open-output (carpeta _md).
+            • POST /api/folders/{batch_id}/items/{item_id}/open-folder.
+            • POST /api/jobs/{job_id}/open-folder?target=output|source.
+        • RecentMarkdownItem ahora incluye source_path.
+    • Frontend (frontend/index.html, frontend/app.js, frontend/styles.css):
+        • Cajas de aviso de rutas (Origen y Guardado en / Convertido en) en el selector de carpeta, selector de archivo individual, vista
+        de lote de carpetas, vista de archivo individual y vistas previas de Recientes / Lote.
+        • Botones Abrir carpeta origen, Abrir carpeta _md y Abrir carpeta en lotes, archivos individuales y vistas previas.
+
+
+    3. Todos los formatos multimedia y documentos: primero a imágenes y luego a .md
+
+    • Pipeline visual (backend/ingestors/visual_ingestor.py, backend/local_engine.py, backend/ingestors/image_ingestor.py,
+    backend/ingestors/registry.py, backend/adapters/ai_adapters.py, backend/pipeline/folder_queue.py):
+        • Office completo: .doc, .docx, .dot, .dotx, .docm, .odt, .rtf, .ppt, .pptx, .pps, .ppsx, .pot, .potx, .pptm, .odp, .xls, .xlsx, .
+        xlsm, .xlsb, .xlt, .xltx, .ods.
+        • PDF y libros/vector: .pdf, .epub, .xps, .oxps, .fb2, .cbz, .svg, .svgz.
+        • Imágenes y multimedia: .png, .jpg, .jpeg, .jfif, .webp, .bmp, .tif/.tiff (multipágina), .gif, .ico, .heic/.heif/.avif (respaldo
+        ffmpeg), videos (.mp4, .mkv, .avi, .mov, .webm, .m4v, .wmv, .mpeg, .mpg, .flv, .3gp) extrayendo fotogramas PNG vía ffmpeg, audio
+        (.mp3, .wav, .m4a, .flac, .ogg, .aac, .wma, .opus, etc.), y documentos de texto/web/datos/código.
+        • Los documentos Office, eBooks, SVG y videos se convierten primero a imágenes PNG (usando LibreOffice, Microsoft Office COM en
+        Windows o PyMuPDF Story / ffmpeg como respaldo) y después de imágenes a Markdown (tanto en modo Pool de IA como con vista previa
+        PNG ↔ .md en archivos individuales).
+
+
+    4. Resumen en tiempo real en formato árbol (Tree) y archivos no procesados
+
+    • Backend (backend/local_engine.py, backend/pipeline/folder_queue.py, backend/storage.py):
+        • Cada archivo omitido registra un motivo descriptivo en español (skip_reason, ej. comprimidos, ejecutables/binarios, bases de
+        datos, fuentes, CAD, sin extensión o extensión no compatible).
+    • Frontend (frontend/index.html, frontend/app.js, frontend/styles.css):
+        • Vista 🌳 Árbol en tiempo real (Tree) actualizada por SSE con conectores (├──, └──, │), iconos de estado (✅, 📄, 🔄, ⏳, ⏭️, ❌),
+        contadores por subcarpeta, archivo en ejecución actual y botón Copiar árbol.
+        • Tarjeta y pestaña Resumen de archivos no procesados en tiempo real con resumen agregado por motivo/extensión y detalle
+        individual de cada archivo omitido, con error (con botón Reintentar) o cancelado, más vista previa en el escaneo previo.
+
+
+reu 5:
+    Se refactorizó y optimizó el enrutamiento de modelos, el análisis de complejidad (tamaño en MB e imágenes HD) y el filtro de calidad visual para
+    multimedia:
+
+    1. Enrutamiento por nivel de modelo y promoción automática (backend/pipeline/routing.py, backend/ai/pool.py, backend/pipeline/engine.py)
+
+    • Imágenes y SVG → best_cnn (Mejor CNN / Alto, 220 DPI):
+        • En modo local utiliza RapidOCR PP-OCRv4 (red neuronal convolucional) con preprocesado CNN sin degradar texto nítido.
+        • En Pool de IA selecciona automáticamente el modelo de mayor capacidad disponible (ej. pro, sonnet, gpt-4o, gpt-5).
+    • PDFs y Presentaciones (.pdf, .ppt, .pptx, .odp, etc.) → medium (Modelo Medio, 160 DPI):
+        • Se promueven automáticamente a best_cnn (Alto) si superan 15 MB o contienen ≥ 5 imágenes HD (≥ 1280px / ≥ 900k px).
+    • Documentos Word (.doc, .docx, .odt, .rtf) y Excel/Texto → small (Modelo Pequeño, 130 DPI):
+        • Inspección rápida automática del tamaño en MB y de las imágenes incrustadas (word/media/, ppt/media/, xl/media/, PDF xrefs):
+            • Si pesa ≥ 8 MB o tiene ≥ 3 imágenes HD → promoción automática a medium (Modelo Medio).
+            • Si pesa ≥ 20 MB o tiene ≥ 6 imágenes HD → promoción automática a best_cnn (Mejor CNN / Alto).
+        • Cada archivo persiste y muestra su model_tier y routing_reason (backend/models.py, backend/storage.py).
+
+
+    2. Exclusión de GIFs, videos e imágenes muy borrosas con aviso claro (backend/pipeline/routing.py, backend/local_engine.py,
+    backend/pipeline/folder_queue.py, backend/main.py)
+
+    • GIFs (.gif) y Videos (.mp4, .mkv, .avi, .mov, .webm, etc.) ya no se convierten a .md.
+    • Detector de desenfoque/borrosidad (inspect_image_quality): evalúa nitidez Laplaciana, bordes (p99) y contraste (std). Las imágenes muy borrosas,
+    desenfocadas, vacías o ilegibles se omiten automáticamente para evitar Markdown erróneo.
+    • Todos ellos quedan registrados como skipped con motivo descriptivo y se advierten en tiempo real tanto en el Árbol (Tree) como en la lista de
+    Resumen de archivos no procesados (y en archivo individual devuelven aviso explícito sin generar .md).
+
+    3. Visualización en UI (frontend/app.js, frontend/index.html, frontend/styles.css)
+
+    • Etiquetas de perfil visibles en el Árbol en tiempo real, Lista ordenada y vista de archivo individual: 🧠 Mejor CNN, ⚖️ Medio, ⚡ Pequeño (con ⬆
+    y tooltip explicando si fue promovido por peso en MB o cantidad de imágenes HD).
+
+    Verificación
+
+    • Sintaxis JS (node --check frontend/app.js) y verificación de IDs del DOM (158/158): OK.
+    • Suite completa de pruebas incluyendo tests/test_visual_pipeline_clear_and_tree.py (enrutamiento por tier, promoción de Word con imágenes HD,
+    emparejamiento en AIProviderPool, y omisión con advertencia de GIF, video e imágenes muy borrosas): 27 passed sin errores.

@@ -45,10 +45,24 @@ class _ProviderRuntime:
             return False
         return True
 
-    def score(self) -> tuple[float, int, int]:
-        """Prefer least-utilized slot first, then priority, then fewest total requests."""
+    def score(self, preferred_tier: str | None = None) -> tuple[int, float, int, int]:
+        """Prefer matching model tier, then least-utilized slot, then priority, then fewest requests."""
         utilization = self.in_flight / max(1, self.config.max_concurrency)
-        return (utilization, self.config.priority, self.total_requests)
+        tier_penalty = 0
+        if preferred_tier:
+            from backend.pipeline.routing import ModelTier, infer_provider_tier
+
+            order = {
+                ModelTier.SMALL.value: 0,
+                ModelTier.MEDIUM.value: 1,
+                ModelTier.BEST_CNN.value: 2,
+            }
+            prov_tier = infer_provider_tier(self.config.model, self.config.kind.value).value
+            target_rank = order.get(preferred_tier, 1)
+            prov_rank = order.get(prov_tier, 1)
+            # Prefer exact tier match (0); prefer upgrading slightly over downgrading for best_cnn
+            tier_penalty = abs(prov_rank - target_rank)
+        return (tier_penalty, utilization, self.config.priority, self.total_requests)
 
 
 class AIProviderPool:
@@ -111,6 +125,7 @@ class AIProviderPool:
         *,
         exclude_ids: set[str] | None = None,
         prefer_distinct_from: set[str] | None = None,
+        preferred_tier: str | None = None,
     ) -> AIProviderConfig:
         """Wait for and reserve one execution slot on the best available AI provider."""
         exclude = exclude_ids or set()
@@ -138,7 +153,7 @@ class AIProviderPool:
                         rt for rt in ready if rt.config.id not in prefer_distinct
                     ]
                     pool_to_pick = distinct_ready or ready
-                    chosen = min(pool_to_pick, key=lambda rt: rt.score())
+                    chosen = min(pool_to_pick, key=lambda rt: rt.score(preferred_tier=preferred_tier))
                     chosen.in_flight += 1
                     chosen.total_requests += 1
                     if chosen.config.rpm_limit > 0:
